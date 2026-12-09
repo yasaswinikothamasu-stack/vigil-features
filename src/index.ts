@@ -75,8 +75,12 @@ mercury.connect(DB_URL);
    // console.log("🚀 HTTP Server created",httpServer);
     initSocket(httpServer);
     const isProd = process.env.NODE_ENV === "production";
+    // Sandbox needs introspection. Set GRAPHQL_INTROSPECTION=false to lock it down later.
+    const introspectionEnabled =
+      process.env.GRAPHQL_INTROSPECTION === "true" ||
+      (!isProd && process.env.GRAPHQL_INTROSPECTION !== "false");
     const apolloServer = new ApolloServer({
-      introspection: !isProd,
+      introspection: introspectionEnabled,
       schema,
       plugins: [ApolloServerPluginDrainHttpServer({ httpServer })],
       rootValue: () => ({
