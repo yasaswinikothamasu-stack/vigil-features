@@ -1,18 +1,36 @@
 import { Redis } from "ioredis";
+
 if (!process.env.REDIS_HOST || !process.env.REDIS_PORT) {
-    throw new Error("Missing Redis environment variables.");
+  throw new Error("Missing Redis environment variables.");
 }
+
+const host = process.env.REDIS_HOST.replace(/^https?:\/\//, "").replace(
+  /\/$/,
+  ""
+);
+const port = Number(process.env.REDIS_PORT) || 6379;
+const password = process.env.REDIS_PASSWORD || undefined;
+const username = process.env.REDIS_USERNAME || undefined;
+
+// Upstash (and many cloud Redis) require TLS
+const useTls =
+  process.env.REDIS_TLS === "true" ||
+  host.includes("upstash.io") ||
+  Boolean(password && host !== "127.0.0.1" && host !== "localhost");
+
 export const redisConnection = new Redis({
-  host: process.env.REDIS_HOST || "127.0.0.1",
-  port: Number(process.env.REDIS_PORT) || 6379,
-  username: process.env.REDIS_USERNAME || undefined,
-  password: process.env.REDIS_PASSWORD || undefined,
+  host,
+  port,
+  username,
+  password,
   maxRetriesPerRequest: null,
+  ...(useTls ? { tls: {} } : {}),
 });
+
 redisConnection.on("connect", () => {
-    console.log("✅ Connected to Redis");
+  console.log("✅ Connected to Redis");
 });
 
 redisConnection.on("error", (err) => {
-    console.error("❌ Redis connection error:", err);
+  console.error("❌ Redis connection error:", err);
 });
