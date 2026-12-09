@@ -24,7 +24,16 @@ export const redisConnection = new Redis({
   username,
   password,
   maxRetriesPerRequest: null,
-  ...(useTls ? { tls: {} } : {}),
+  connectTimeout: 15000,
+  ...(useTls
+    ? {
+        tls: {
+          // Required for Upstash / cloud Redis TLS
+          rejectUnauthorized: true,
+          servername: host,
+        },
+      }
+    : {}),
 });
 
 redisConnection.on("connect", () => {

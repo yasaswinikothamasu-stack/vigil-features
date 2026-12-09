@@ -40,6 +40,15 @@ mercury.addGraphqlSchema(typeDefs, resolvers);
 const corsOptions = getCorsOptions();
 app.use(cors(corsOptions));
 
+app.get("/", (_req, res) => {
+  res.status(200).json({
+    service: "vigil",
+    status: "ok",
+    graphql: "/graphql",
+    health: "/health",
+    ready: "/ready",
+  });
+});
 app.get("/health", healthHandler);
 app.get("/ready", readyHandler);
 
@@ -199,12 +208,15 @@ mercury.connect(DB_URL);
     res.status(500).send("Google OAuth failed");
   }
     });
-    const PORT = process.env.PORT || 4005;
-    await new Promise<void>((resolve) => httpServer.listen({ port: PORT }, resolve));
-    console.log(`🚀 Server ready at http://localhost:${PORT}/graphql`);
-    console.log(`❤️  Health at http://localhost:${PORT}/health`);
-    console.log(`✅ Ready at http://localhost:${PORT}/ready`);
-    console.log(`🔗 Auth ready at http://localhost:${PORT}/auth/google`);
+    const PORT = Number(process.env.PORT) || 4005;
+    // Render/Docker require binding on 0.0.0.0 (not just localhost)
+    await new Promise<void>((resolve) =>
+      httpServer.listen({ port: PORT, host: "0.0.0.0" }, resolve)
+    );
+    console.log(`🚀 Server ready on 0.0.0.0:${PORT}`);
+    console.log(`❤️  Health at /health`);
+    console.log(`✅ Ready at /ready`);
+    console.log(`🔗 GraphQL at /graphql`);
   } catch (error) {
     console.error("❌ Error starting server:", error);
     process.exit(1);
