@@ -11,10 +11,13 @@ export const setContext = async (req: any) => {
   if (!requestedApi || requestedApi === "introspectionquery") {
     return { ...req, user: { profile: "Anonymous" } };
   }
+  // Apollo landing-page smoke query uses __typename; keep schema probes public
   if (
-  !requestedApi ||
-  requestedApi === "__schema" ||
-  requestedApi === "__type"
+    !requestedApi ||
+    requestedApi === "__schema" ||
+    requestedApi === "__type" ||
+    requestedApi === "__typename" ||
+    requestedApi === "hello"
   ) {
     return {
       ...req,
