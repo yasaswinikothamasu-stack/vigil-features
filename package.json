@@ -11,7 +11,7 @@
     "start": "npm run build && cross-env NODE_ENV=production node dist/src/index.js",
     "worker:email": "nodemon src/utils/queue.ts",
     "create-index": "node dist/src/utils/create-index.js",
-    "create-embeddings": "ts-node src/utils/create-embeddings.ts",
+    "create-embeddings": "tsx src/utils/create-embeddings.ts",
     "test": "majestic"
   },
   "author": "yasaswini-tech01 <Yasaswini.Kothamasu@vithiit.com>",

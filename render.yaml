@@ -1,0 +1,37 @@
+# Render Blueprint — connect this repo in Render Dashboard → New → Blueprint
+# Free web service. Add a free Redis (Upstash or Render Key Value) separately.
+services:
+  - type: web
+    name: vigil-api
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DB_URL
+        sync: false
+      - key: SECRET_TOKEN_KEY
+        generateValue: true
+      - key: GEMINIAI_API_KEY
+        sync: false
+      - key: REDIS_HOST
+        sync: false
+      - key: REDIS_PORT
+        sync: false
+      - key: REDIS_PASSWORD
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: CLIENT_ID
+        sync: false
+      - key: CLIENT_SECRET
+        sync: false
+      - key: REDIRECT_URI
+        sync: false
+      - key: GEMINI_CHAT_MODEL
+        value: gemini-flash-latest
+      - key: GEMINI_EMBED_MODEL
+        value: gemini-embedding-001
+      - key: GEMINI_EMBED_DIMS
+        value: "768"
