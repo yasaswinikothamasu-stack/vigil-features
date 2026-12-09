@@ -1,6 +1,6 @@
-import { MongoClient ,ObjectId} from "mongodb";
+import { MongoClient, ObjectId } from "mongodb";
 import { getEmbedding } from "../utils/embeddings";
-import ollama from "ollama";
+import { askGemini } from "./gemini.js";
 
 export async function searchSimilarMessagesInternal(
   query: string,
@@ -17,7 +17,6 @@ export async function searchSimilarMessagesInternal(
 
     // Generate embedding for user query
     const queryEmbedding = await getEmbedding(query);
-    console.log(queryEmbedding,"queryEmbedding");
 
     const results = await collection
       .aggregate([
@@ -50,7 +49,6 @@ export async function searchSimilarMessagesInternal(
         },
       ])
       .toArray();
-      console.log(results,"results");
 
     return results;
   } finally {
@@ -58,17 +56,7 @@ export async function searchSimilarMessagesInternal(
   }
 }
 
-
+/** @deprecated use askGemini — kept name for older imports */
 export async function askOllama(prompt: string) {
-  const response = await ollama.chat({
-    model: "llama3.1:8b",
-    messages: [
-      {
-        role: "user",
-        content: prompt,
-      },
-    ],
-  });
-
-  return response.message.content;
+  return askGemini(prompt);
 }

@@ -6,11 +6,8 @@ import { GraphQLError } from "graphql";
 import { parse } from "graphql";
 
 export const setContext = async (req: any) => {
-  console.log(req.header,"req.header")
-  console.log(req.headers.authorization,"eree")
   const base = new Base();
   const requestedApi: string = getRequestedApi(req.body.query);
-  console.log(requestedApi,"requestedApi...");
   if (!requestedApi || requestedApi === "introspectionquery") {
     return { ...req, user: { profile: "Anonymous" } };
   }
@@ -33,9 +30,7 @@ export const setContext = async (req: any) => {
         throw new GraphQLError("Authorization is required");
       }
       const session: string = req.headers.authorization;
-      console.log(session,"session...");
       const connect = new Connect(session);
-      console.log(connect,"connect...");
       try {
         connect.validateSession(session);
         let gmailOAuthClient = null;

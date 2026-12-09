@@ -1,12 +1,12 @@
 import mercury from "@mercury-js/core";
 import bcrypt from "bcryptjs";
-import ollama from "ollama";
+import { askGemini } from "../utils/gemini.js";
 import { ObjectId } from "mongodb";
 import { redisConnection as redis} from "../utils/redis";
 import { sendOtpEmail } from "../utils/sendEmail";
 import { sendOtpSms,sentMessage } from "../utils/sendSms";
-import {searchSimilarMessagesInternal,askOllama}from "../utils/vector-query";
-import { emailQueue, messageWorker } from "./queue";
+import { searchSimilarMessagesInternal } from "../utils/vector-query";
+import { emailQueue, messageWorker } from "../utils/queue";
 import { ApolloCtx, ctxUser } from "../connect";
 import { setContext } from "../helpers/setContext.ts";
 import { ensureContactForSender } from "../functions";
@@ -17,7 +17,7 @@ import mongoose from "mongoose";
 import { google } from "googleapis";
 import { GraphQLError } from "graphql";
 import { MongoClient } from 'mongodb';
-import {getEmbedding} from '../utils/embeddings.js'
+import {getEmbedding} from '../utils/embeddings'
 
 import dotenv from "dotenv";
 dotenv.config();
@@ -35,17 +35,11 @@ export const resolvers = {
     if (!ctx.user?.id) {
       throw new GraphQLError("Unauthorized");
     }
-    console.log(ctx.user.is,"iddd");
-    console.log("CLIENT_ID =", process.env.CLIENT_ID);
-    console.log("CLIENT_SECRET =", process.env.CLIENT_SECRET);
-    console.log("REDIRECT_URI =", process.env.REDIRECT_URI);
     const oauth2Client = new google.auth.OAuth2(
       process.env.CLIENT_ID,
       process.env.CLIENT_SECRET,
       process.env.REDIRECT_URI
     );
-    console.log(oauth2Client,"oauth2Client...");
-    let gmailOAuthClient=oauth2Client;
     const url = oauth2Client.generateAuthUrl({
       access_type: "offline",
       prompt: "consent",
@@ -265,50 +259,13 @@ export const resolvers = {
           Answer in 3 bullet points.
           Maximum 60 words.
           `;
-        console.log("prompt",prompt);
-        console.log("PROMPT LENGTH:", prompt.length);
-        console.log("BEFORE OLLAMA");
-
       try {
-        console.timeEnd("senderStats");
-        console.timeEnd("unreadMessages");
-        console.timeEnd("embedding");
-        console.timeEnd("vectorSearch");
-        console.timeEnd("ollama");
-        console.timeEnd("total");
-        console.time("ollama");
-        const response = await ollama.chat({
-        model: "llama3.2:3b",
-        messages: [
-          {
-            role: "user",
-            content: prompt,
-          },
-        ],
-      });
-      console.timeEnd("ollama");
-      console.log("FINAL RETURN TYPE:", typeof response.message.content);
-    console.log("FINAL RETURN:", {
-      message: response.message.content,
-    });
-
-    console.log("OLLAMA RESPONSE:", JSON.stringify(response, null, 2));
-    console.log("CONTENT:", response?.message?.content);
-    console.log(
-      "RETURN VALUE:",
-      JSON.stringify(
-        {
-          message: response?.message?.content,
-        },
-        null,
-        2
-      )
-    );
-    return {message: response.message.content};
-    }catch(err){
-      console.log(err)
-      throw err
-    }
+        const content = await askGemini(prompt);
+        return { message: content };
+      } catch (err) {
+        console.error("askAssistant Gemini error:", err);
+        throw err;
+      }
   },
 },
 
@@ -459,6 +416,64 @@ export const resolvers = {
         userId: newUser.id,
       };
     },
+    resendOtp: async (
+      _: any,
+      { input }: { input: { email?: string; phone?: string } }
+    ) => {
+      const authCtx = {
+        id: "system",
+        profile: "SUPER_ADMIN",
+      };
+
+      const email = input.email?.trim().toLowerCase();
+      const phone = input.phone?.trim();
+
+      if (!email && !phone) {
+        throw new GraphQLError("Provide email and/or phone to resend OTP");
+      }
+
+      const filter: Record<string, string> = {};
+      if (email) filter.email = email;
+      if (phone) filter.phone = phone;
+
+      const users = await mercury.db.User.list(filter, authCtx);
+      if (users.length === 0) {
+        throw new GraphQLError("User not found");
+      }
+
+      const user = users[0];
+      const sends: Promise<unknown>[] = [];
+      const channels: string[] = [];
+
+      if (email && !user.isEmailVerified) {
+        const otp = Math.floor(100000 + Math.random() * 900000).toString();
+        await redis.setex(`otp:email:${email}`, 300, otp);
+        sends.push(sendOtpEmail(email, otp));
+        channels.push("email");
+      }
+
+      if (phone && !user.isPhoneVerified) {
+        const otp = Math.floor(100000 + Math.random() * 900000).toString();
+        await redis.setex(`otp:phone:${phone}`, 300, otp);
+        sends.push(sendOtpSms(phone, otp));
+        channels.push("phone");
+      }
+
+      if (channels.length === 0) {
+        throw new GraphQLError("Nothing to verify — already verified");
+      }
+
+      try {
+        await Promise.all(sends);
+      } catch (err) {
+        console.error("OTP resend notification failed", err);
+        throw new GraphQLError("Failed to send OTP. Please try again.");
+      }
+
+      return {
+        message: `OTP resent to ${channels.join(" and ")}`,
+      };
+    },
     verifyPhoneOtp: async (
       _: any,
       { input }: { input: { phone: string; otp: string } }
@@ -578,9 +593,6 @@ export const resolvers = {
         phone: user.phone,
         email: user.email,
       });
-
-      console.log(token, "token....");
-      // --- CHANGED SECTION END ---
 
       await mercury.db.User.update(
         { _id: user.id },

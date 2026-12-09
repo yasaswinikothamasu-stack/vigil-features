@@ -9,15 +9,20 @@ import { ApolloServer } from "@apollo/server";
 import { expressMiddleware } from "@apollo/server/express4";
 import { ApolloServerPluginDrainHttpServer } from "@apollo/server/plugin/drainHttpServer";
 import * as dotenv from "dotenv";
-import { initSocket } from "./socket/socket";
+import { initSocket } from "./socket/socket.js";
 import { google } from "googleapis";
 import { typeDefs, resolvers } from "./elastic-search";
 import { setContext } from "./helpers/setContext";
+import { getCorsOptions } from "./helpers/cors";
+import { healthHandler, readyHandler } from "./helpers/health";
 import { emailQueue, messageWorker } from "./utils/queue";
 import "./models";
 import "./profiles";
 import "./hooks";
 import "./utils";
+
+dotenv.config();
+
 const app = express();
 app.use(bodyParser.json({ limit: "200mb" }));
 app.use(bodyParser.urlencoded({ limit: "200mb", extended: true }));
@@ -29,18 +34,14 @@ console.log("📢 Initializing message worker...");
 if (messageWorker) {
   console.log("✅ Worker instance is ready");
 }
-dotenv.config();
-
-
-
 
 // Schema Setup
 mercury.addGraphqlSchema(typeDefs, resolvers);
-const corsOptions = {
-  origin: "*",
-  credentials: true,
-};
+const corsOptions = getCorsOptions();
 app.use(cors(corsOptions));
+
+app.get("/health", healthHandler);
+app.get("/ready", readyHandler);
 
 const schema = applyMiddleware(
   makeExecutableSchema({
@@ -64,8 +65,9 @@ mercury.connect(DB_URL);
     const httpServer = http.createServer(app);
    // console.log("🚀 HTTP Server created",httpServer);
     initSocket(httpServer);
+    const isProd = process.env.NODE_ENV === "production";
     const apolloServer = new ApolloServer({
-      introspection: true,
+      introspection: !isProd,
       schema,
       plugins: [ApolloServerPluginDrainHttpServer({ httpServer })],
       rootValue: () => ({
@@ -84,14 +86,12 @@ mercury.connect(DB_URL);
     );
     app.get("/auth/google/callback", async (req, res) => {
   try {
-    console.log("hiii");
     const { code, state } = req.query;
     if (!code || !state) {
       return res.status(400).send("Invalid OAuth callback");
     }
 
     const userId = state as string; // app user id
-    console.log(userId,"userID");
 
     const oauth2Client = new google.auth.OAuth2(
       process.env.CLIENT_ID,
@@ -202,6 +202,8 @@ mercury.connect(DB_URL);
     const PORT = process.env.PORT || 4005;
     await new Promise<void>((resolve) => httpServer.listen({ port: PORT }, resolve));
     console.log(`🚀 Server ready at http://localhost:${PORT}/graphql`);
+    console.log(`❤️  Health at http://localhost:${PORT}/health`);
+    console.log(`✅ Ready at http://localhost:${PORT}/ready`);
     console.log(`🔗 Auth ready at http://localhost:${PORT}/auth/google`);
   } catch (error) {
     console.error("❌ Error starting server:", error);

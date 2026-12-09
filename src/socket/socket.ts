@@ -2,6 +2,7 @@ import { Server } from "socket.io";
 import type { Server as HttpServer } from "http";
 import jwt from "jsonwebtoken";
 import dotenv from "dotenv";
+import { getAllowedOrigins } from "../helpers/cors.js";
 
 dotenv.config();
 const userSocketMap = new Map<string, string>();
@@ -9,9 +10,14 @@ const userSocketMap = new Map<string, string>();
 let io: Server;
 
 export function initSocket(httpServer: HttpServer) {
+  const jwtSecret = process.env.SECRET_TOKEN_KEY;
+  if (!jwtSecret) {
+    throw new Error("SECRET_TOKEN_KEY is missing — cannot authenticate sockets");
+  }
+
   io = new Server(httpServer, {
     cors: {
-      origin: "http://localhost:5173",
+      origin: getAllowedOrigins(),
       methods: ["GET", "POST"],
       credentials: true,
     },
@@ -23,7 +29,6 @@ export function initSocket(httpServer: HttpServer) {
     console.log("⚡ Socket connected:", socket.id);
 
     const token = socket.handshake.auth?.token;
-    console.log("🔥 Token received:", token);
 
     if (!token) {
       console.log("❌ No token, disconnecting socket");
@@ -32,19 +37,22 @@ export function initSocket(httpServer: HttpServer) {
     }
 
     try {
-      const payload = jwt.verify(token, "vigil123") as any;
-      const userId = String(payload.id);
+      const payload = jwt.verify(token, jwtSecret) as { id?: string };
+      if (!payload?.id) {
+        socket.disconnect();
+        return;
+      }
 
+      const userId = String(payload.id);
       userSocketMap.set(userId, socket.id);
 
       console.log(`👤 User ${userId} mapped to socket ${socket.id}`);
-      console.log("🟢 ONLINE USERS:", userSocketMap);
 
       socket.on("disconnect", () => {
         userSocketMap.delete(userId);
         console.log(`❌ User ${userId} disconnected`);
       });
-    } catch (err) {
+    } catch {
       console.log("❌ Invalid JWT, disconnecting socket");
       socket.disconnect();
     }

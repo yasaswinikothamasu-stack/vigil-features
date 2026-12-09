@@ -1,7 +1,6 @@
 export const typeDefs = `
   type Query {
     hello(name: String): String
-    emailsAndContactsDisplay(input: EmailAndContactInput!): [EmailAndContact]
     getGmailConsentUrl(input:token!):url
     getImportantNotifications(input:notificationInput):ImportantNotificationsResponse
     getUniquegmails(input:UniqueGmailInput!):[SenderStats]
@@ -22,15 +21,6 @@ export const typeDefs = `
   message: String!
   }
 
-  input EmailAndContactInput {
-    ownerUserId:String!
-    isMsg:Boolean
-    isEmail:Boolean
-  }
-  type EmailAndContact{
-     email:String
-     messageCount:Int
-  }
   input UniqueGmailInput{
   isEmail:Boolean!
   }
@@ -41,7 +31,7 @@ export const typeDefs = `
   }
   type Mutation {
   signUp(input: SignUpInput!): SignUpResponse!
-  verifyOtp(input: VerifyOtpInput!): VerifyOtpResponse!
+  resendOtp(input: ResendOtpInput!): VerifyOtpResponse!
   verifyPhoneOtp(input: VerifyPhoneOtpInput!): VerifyOtpResponse!
   verifyEmailOtp(input: VerifyEmailOtpInput!): VerifyOtpResponse!
   signIn(input: SignInInput!): SignInResponse!
@@ -99,10 +89,6 @@ export const typeDefs = `
   type SignUpResponse {
     message: String!
   }
-input VerifyOtpInput {
-  userId: ID!
-  otp: String!
-}
 
 type ImportantNotificationsResponse {
   count: Int!
@@ -135,6 +121,11 @@ type SignInResponse {
   token: String!
 }
 
+input ResendOtpInput {
+  email: String
+  phone: String
+}
+
 input VerifyPhoneOtpInput {
   phone: String!
   otp: String!
@@ -143,10 +134,6 @@ input VerifyPhoneOtpInput {
 input VerifyEmailOtpInput {
   email: String!
   otp: String!
-}
-
-type VerifyOtpResponse {
-  message: String!
 }
   input CreateContactInput {
   contactUserId: ID!

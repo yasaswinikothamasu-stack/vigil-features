@@ -1,1 +1,7 @@
-export const baseApis = ["signin", "verifyotp", "signup", "resendotp","verifyphoneotp","verifyemailotp"];
+export const baseApis = [
+  "signin",
+  "signup",
+  "resendotp",
+  "verifyphoneotp",
+  "verifyemailotp",
+];
