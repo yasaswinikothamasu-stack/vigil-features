@@ -35,3 +35,25 @@ services:
         value: gemini-embedding-001
       - key: GEMINI_EMBED_DIMS
         value: "768"
+
+  # Read-only MCP server for external agents (see vigil-mcp/README.md)
+  - type: web
+    name: vigil-mcp
+    runtime: docker
+    plan: free
+    dockerfilePath: ./vigil-mcp/Dockerfile
+    dockerContext: ./vigil-mcp
+    healthCheckPath: /health
+    envVars:
+      - key: VIGIL_API_URL
+        value: https://vigil-features-0nvl.onrender.com/graphql
+      - key: PUBLIC_URL
+        sync: false # this service's own URL, e.g. https://vigil-mcp.onrender.com
+      - key: GOOGLE_CLIENT_ID
+        sync: false # same value as the API's CLIENT_ID is fine
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: MCP_AUTH_SECRET
+        generateValue: true
+      - key: HOST
+        value: 0.0.0.0

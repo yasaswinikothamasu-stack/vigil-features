@@ -1,0 +1,307 @@
+// End-to-end: fake Google + fake Vigil API <- vigil-mcp (HTTP, OAuth) <- official MCP client.
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import { createHash, randomBytes } from "node:crypto";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+
+const MCP_PORT = 3399;
+const MCP = `http://127.0.0.1:${MCP_PORT}`;
+const PUBLIC_URL = `http://localhost:${MCP_PORT}`;
+const CLIENT_REDIRECT = "http://localhost:9999/callback";
+
+const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
+const fakeJwt = (claims) => `${b64({ alg: "HS256" })}.${b64(claims)}.sig`;
+const ALICE_JWT = fakeJwt({ id: "u1", email: "alice@gmail.com", exp: Math.floor(Date.now() / 1000) + 30 * 86400 });
+
+// Google "code" -> Google ID token -> Vigil account
+const GOOGLE_CODES = { "code-alice": "idtoken-alice", "code-stranger": "idtoken-stranger" };
+
+const graphqlCalls = [];
+let fake;
+let mcpProc;
+
+function startFakes() {
+  return new Promise((resolve) => {
+    const srv = http.createServer((req, res) => {
+      let raw = "";
+      req.on("data", (c) => (raw += c));
+      req.on("end", () => {
+        res.setHeader("content-type", "application/json");
+        if (req.url === "/google/token") {
+          const code = new URLSearchParams(raw).get("code");
+          const id = GOOGLE_CODES[code];
+          if (!id) {
+            res.statusCode = 400;
+            return res.end(JSON.stringify({ error: "invalid_grant" }));
+          }
+          return res.end(JSON.stringify({ access_token: "g", id_token: id, expires_in: 3600, token_type: "Bearer" }));
+        }
+        // Vigil GraphQL
+        const body = JSON.parse(raw);
+        graphqlCalls.push({ url: req.url, auth: req.headers.authorization, body });
+        const q = body.query;
+        if (q.includes("signInWithGoogle")) {
+          if (body.variables.input.idToken === "idtoken-alice") {
+            return res.end(JSON.stringify({ data: { signInWithGoogle: { token: ALICE_JWT } } }));
+          }
+          return res.end(JSON.stringify({ errors: [{ message: "No Vigil account for stranger@gmail.com. Sign up in Vigil with this email first." }] }));
+        }
+        if (req.headers.authorization !== ALICE_JWT) {
+          res.statusCode = 500;
+          return res.end(JSON.stringify({ errors: [{ message: "Invalid Session!!" }] }));
+        }
+        let data;
+        if (q.includes("getImportantNotifications")) {
+          data = { getImportantNotifications: { count: 1, notifications: [
+            { senderEmail: "boss@corp.com", senderName: "Boss", subject: "Urgent", priorityScore: 90 },
+          ] } };
+        } else if (q.includes("getUniquegmails")) {
+          data = { getUniquegmails: [{ senderEmail: "a@b.com", senderName: "A", emailCount: 7 }] };
+        } else if (q.includes("askAssistant")) {
+          data = { askAssistant: { message: `You asked: ${body.variables.input.question}` } };
+        }
+        res.end(JSON.stringify({ data }));
+      });
+    });
+    srv.listen(0, "127.0.0.1", () => resolve(srv));
+  });
+}
+
+async function waitForHealth() {
+  for (let i = 0; i < 50; i++) {
+    try {
+      if ((await fetch(`${MCP}/health`)).ok) return;
+    } catch {}
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error("MCP server did not start");
+}
+
+const pkce = () => {
+  const verifier = randomBytes(32).toString("base64url");
+  return { verifier, challenge: createHash("sha256").update(verifier).digest("base64url") };
+};
+
+async function register() {
+  const r = await fetch(`${MCP}/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ client_name: "test", redirect_uris: [CLIENT_REDIRECT], token_endpoint_auth_method: "none" }),
+  });
+  assert.equal(r.status, 201);
+  return (await r.json()).client_id;
+}
+
+/** Runs /authorize and returns the Google sign-in URL the user is sent to. */
+async function startAuthorize(clientId, challenge) {
+  const u = new URL(`${MCP}/authorize`);
+  Object.entries({
+    response_type: "code", client_id: clientId, redirect_uri: CLIENT_REDIRECT,
+    code_challenge: challenge, code_challenge_method: "S256", state: "client-state",
+  }).forEach(([k, v]) => u.searchParams.set(k, v));
+  const r = await fetch(u, { redirect: "manual" });
+  assert.equal(r.status, 302);
+  return new URL(r.headers.get("location"));
+}
+
+/** Simulates Google redirecting the browser back to vigil-mcp. */
+const googleCallback = (googleUrl, params) =>
+  fetch(`${MCP}/oauth/google/callback?${new URLSearchParams({ state: googleUrl.searchParams.get("state"), ...params })}`,
+    { redirect: "manual" });
+
+const tokenRequest = (params) =>
+  fetch(`${MCP}/token`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams(params),
+  });
+
+/** Full "connect + sign in with Google" flow; returns the MCP access token. */
+async function signInAs(googleCode) {
+  const clientId = await register();
+  const { verifier, challenge } = pkce();
+  const googleUrl = await startAuthorize(clientId, challenge);
+  const back = new URL((await googleCallback(googleUrl, { code: googleCode })).headers.get("location"));
+  const code = back.searchParams.get("code");
+  const r = await tokenRequest({ grant_type: "authorization_code", code, code_verifier: verifier, client_id: clientId, redirect_uri: CLIENT_REDIRECT });
+  assert.equal(r.status, 200, await r.clone().text());
+  return { ...(await r.json()), clientId, code, verifier };
+}
+
+async function connect(accessToken) {
+  const client = new Client({ name: "test", version: "0.0.0" });
+  await client.connect(new StreamableHTTPClientTransport(new URL(`${MCP}/mcp`), {
+    requestInit: { headers: { Authorization: `Bearer ${accessToken}` } },
+  }));
+  return client;
+}
+
+before(async () => {
+  fake = await startFakes();
+  const base = `http://127.0.0.1:${fake.address().port}`;
+  mcpProc = spawn(process.execPath, [fileURLToPath(new URL("../dist/index.js", import.meta.url))], {
+    env: {
+      ...process.env,
+      VIGIL_API_URL: base, // no /graphql: server must append it
+      PORT: String(MCP_PORT), HOST: "127.0.0.1", PUBLIC_URL,
+      MCP_AUTH_SECRET: "test-secret-test-secret-test-secret-1234",
+      GOOGLE_CLIENT_ID: "google-client-id", GOOGLE_CLIENT_SECRET: "google-secret",
+      GOOGLE_OAUTH_AUTH_URL: `${base}/google/auth`, GOOGLE_OAUTH_TOKEN_URL: `${base}/google/token`,
+    },
+    stdio: ["ignore", "inherit", "inherit"],
+  });
+  await waitForHealth();
+});
+
+after(() => {
+  mcpProc?.kill();
+  fake?.close();
+});
+
+test("unauthenticated /mcp returns 401 pointing to OAuth metadata", async () => {
+  const r = await fetch(`${MCP}/mcp`, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  });
+  assert.equal(r.status, 401);
+  assert.match(r.headers.get("www-authenticate"), /resource_metadata=".*oauth-protected-resource\/mcp"/);
+  const meta = await (await fetch(`${MCP}/.well-known/oauth-protected-resource/mcp`)).json();
+  assert.deepEqual(meta.authorization_servers.map((s) => s.replace(/\/$/, "")), [PUBLIC_URL]);
+  const as = await (await fetch(`${MCP}/.well-known/oauth-authorization-server`)).json();
+  assert.equal(as.authorization_endpoint, `${PUBLIC_URL}/authorize`);
+});
+
+test("/authorize sends the user to Google sign-in with account picker", async () => {
+  const googleUrl = await startAuthorize(await register(), pkce().challenge);
+  assert.equal(googleUrl.pathname, "/google/auth");
+  assert.equal(googleUrl.searchParams.get("client_id"), "google-client-id");
+  assert.equal(googleUrl.searchParams.get("redirect_uri"), `${PUBLIC_URL}/oauth/google/callback`);
+  assert.equal(googleUrl.searchParams.get("scope"), "openid email profile");
+  assert.equal(googleUrl.searchParams.get("prompt"), "select_account");
+});
+
+test("after Google sign-in the tools read that user's mailbox", async () => {
+  const { access_token, token_type, expires_in } = await signInAs("code-alice");
+  assert.equal(token_type, "Bearer");
+  assert.ok(expires_in > 29 * 86400);
+  assert.ok(!access_token.includes(ALICE_JWT), "Vigil JWT must not be readable in the access token");
+
+  const signIn = graphqlCalls.find((c) => c.body.query.includes("signInWithGoogle"));
+  assert.equal(signIn.body.variables.input.idToken, "idtoken-alice");
+  assert.equal(signIn.auth, undefined, "signInWithGoogle is public");
+
+  const client = await connect(access_token);
+  const { tools } = await client.listTools();
+  assert.deepEqual(tools.map((t) => t.name).sort(),
+    ["ask_assistant", "get_connected_mailbox", "get_important_notifications", "get_unique_senders"]);
+  for (const t of tools) assert.equal(t.annotations?.readOnlyHint, true);
+
+  const who = await client.callTool({ name: "get_connected_mailbox", arguments: {} });
+  assert.equal(JSON.parse(who.content[0].text).email, "alice@gmail.com");
+
+  const n = await client.callTool({ name: "get_important_notifications", arguments: { limit: 5, minPriority: 50 } });
+  assert.equal(JSON.parse(n.content[0].text).notifications[0].senderEmail, "boss@corp.com");
+  const last = graphqlCalls.at(-1);
+  assert.equal(last.url, "/graphql");
+  assert.equal(last.auth, ALICE_JWT, "Vigil receives the bare JWT of the signed-in user");
+  assert.deepEqual(last.body.variables, { input: { limit: 5, minPriority: 50 } });
+
+  const s = await client.callTool({ name: "get_unique_senders", arguments: {} });
+  assert.equal(JSON.parse(s.content[0].text)[0].emailCount, 7);
+  assert.deepEqual(graphqlCalls.at(-1).body.variables, { input: { isEmail: true } });
+
+  const a = await client.callTool({ name: "ask_assistant", arguments: { question: "Anything urgent?" } });
+  assert.equal(JSON.parse(a.content[0].text).message, "You asked: Anything urgent?");
+  await client.close();
+});
+
+test("authorization code is single-use", async () => {
+  const { code, verifier, clientId } = await signInAs("code-alice");
+  const again = await tokenRequest({ grant_type: "authorization_code", code, code_verifier: verifier, client_id: clientId, redirect_uri: CLIENT_REDIRECT });
+  assert.equal(again.status, 400);
+  assert.equal((await again.json()).error, "invalid_grant");
+});
+
+test("wrong PKCE verifier is rejected", async () => {
+  const clientId = await register();
+  const { challenge } = pkce();
+  const googleUrl = await startAuthorize(clientId, challenge);
+  const code = new URL((await googleCallback(googleUrl, { code: "code-alice" })).headers.get("location")).searchParams.get("code");
+  const r = await tokenRequest({ grant_type: "authorization_code", code, code_verifier: pkce().verifier, client_id: clientId, redirect_uri: CLIENT_REDIRECT });
+  assert.equal(r.status, 400);
+});
+
+test("Google account with no Vigil user gets a clear error page", async () => {
+  const googleUrl = await startAuthorize(await register(), pkce().challenge);
+  const r = await googleCallback(googleUrl, { code: "code-stranger" });
+  assert.equal(r.status, 403);
+  assert.match(await r.text(), /No Vigil account for stranger@gmail\.com/);
+});
+
+test("cancelling Google sign-in returns access_denied to the client", async () => {
+  const googleUrl = await startAuthorize(await register(), pkce().challenge);
+  const back = new URL((await googleCallback(googleUrl, { error: "access_denied" })).headers.get("location"));
+  assert.equal(back.origin + back.pathname, CLIENT_REDIRECT);
+  assert.equal(back.searchParams.get("error"), "access_denied");
+  assert.equal(back.searchParams.get("state"), "client-state");
+});
+
+test("forged or tampered tokens are rejected", async () => {
+  const { access_token } = await signInAs("code-alice");
+  const tampered = access_token.slice(0, -2) + (access_token.endsWith("AA") ? "BB" : "AA");
+  for (const token of [tampered, ALICE_JWT]) {
+    const r = await fetch(`${MCP}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    assert.equal(r.status, 401);
+  }
+  const bad = await fetch(`${MCP}/oauth/google/callback?state=forged&code=code-alice`, { redirect: "manual" });
+  assert.equal(bad.status, 400);
+});
+
+test("GET /mcp is rejected (stateless server)", async () => {
+  assert.equal((await fetch(`${MCP}/mcp`)).status, 405);
+});
+
+test("a standard MCP client discovers and completes the Google sign-in by itself", async () => {
+  const { UnauthorizedError } = await import("@modelcontextprotocol/sdk/client/auth.js");
+  const store = {};
+  let authUrl;
+  const authProvider = {
+    get redirectUrl() { return CLIENT_REDIRECT; },
+    get clientMetadata() {
+      return { client_name: "sdk-client", redirect_uris: [CLIENT_REDIRECT], token_endpoint_auth_method: "none",
+        grant_types: ["authorization_code"], response_types: ["code"] };
+    },
+    clientInformation: () => store.client,
+    saveClientInformation: (c) => { store.client = c; },
+    tokens: () => store.tokens,
+    saveTokens: (t) => { store.tokens = t; },
+    redirectToAuthorization: (url) => { authUrl = url; },
+    saveCodeVerifier: (v) => { store.verifier = v; },
+    codeVerifier: () => store.verifier,
+  };
+  const url = new URL(`${PUBLIC_URL}/mcp`); // as a real client would use it
+  const transport = new StreamableHTTPClientTransport(url, { authProvider });
+  await assert.rejects(new Client({ name: "sdk", version: "0" }).connect(transport), UnauthorizedError);
+
+  // The "browser": client's authorize URL -> Google -> back to vigil-mcp -> client redirect
+  const toGoogle = await fetch(authUrl.href.replace(PUBLIC_URL, MCP), { redirect: "manual" });
+  const googleUrl = new URL(toGoogle.headers.get("location"));
+  assert.equal(googleUrl.pathname, "/google/auth");
+  const back = new URL((await googleCallback(googleUrl, { code: "code-alice" })).headers.get("location"));
+  await transport.finishAuth(back.searchParams.get("code"));
+
+  const client = new Client({ name: "sdk", version: "0" });
+  await client.connect(new StreamableHTTPClientTransport(url, { authProvider }));
+  const who = await client.callTool({ name: "get_connected_mailbox", arguments: {} });
+  assert.equal(JSON.parse(who.content[0].text).email, "alice@gmail.com");
+  await client.close();
+});

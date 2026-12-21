@@ -96,3 +96,5 @@ Point a read-only MCP at:
 `https://YOUR-RENDER-URL/graphql`
 
 Tools: notifications, unique senders, `askAssistant` (Gemini behind the API). Agents never call Gemini or Ollama directly.
+
+This is implemented in [`vigil-mcp/`](vigil-mcp/README.md) and deployed as the `vigil-mcp` service in `render.yaml`.

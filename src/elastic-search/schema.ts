@@ -5,7 +5,7 @@ export const typeDefs = `
     getImportantNotifications(input:notificationInput):ImportantNotificationsResponse
     getUniquegmails(input:UniqueGmailInput!):[SenderStats]
     askAssistant(input:AssistantInput!):AssistantResponse
-      }
+  }
     
   input SearchInput {
     query: String!, 
@@ -35,6 +35,7 @@ export const typeDefs = `
   verifyPhoneOtp(input: VerifyPhoneOtpInput!): VerifyOtpResponse!
   verifyEmailOtp(input: VerifyEmailOtpInput!): VerifyOtpResponse!
   signIn(input: SignInInput!): SignInResponse!
+  signInWithGoogle(input: GoogleSignInInput!): SignInResponse!
   creatingEmailContact(input:ContactInput!):ContactInResponse!
   updatingEmailContact(input:UpdateContact!):String!
   creatingContact(input: CreateContactInput!): CreateContactResponse!
@@ -113,6 +114,11 @@ type VerifyOtpResponse {
 input SignInInput {
   identifier: String!  # email OR phone
   password: String!
+}
+
+# Google ID token (JWT) from a Google sign-in, e.g. the vigil-mcp connect flow
+input GoogleSignInInput {
+  idToken: String!
 }
 
 type SignInResponse {
