@@ -22,6 +22,8 @@ const GOOGLE_CODES = { "code-alice": "idtoken-alice", "code-stranger": "idtoken-
 const GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
 
 const graphqlCalls = [];
+let wakeCalls = 0;
+let gatewayErrors = 0; // how many GraphQL calls to answer like a sleeping Render instance
 let fake;
 let mcpProc;
 
@@ -42,6 +44,16 @@ function startFakes() {
           return res.end(JSON.stringify({ access_token: "g", id_token: id, refresh_token: "refresh-" + code,
             scope: code === "code-no-gmail" ? "openid email profile" : `openid email profile ${GMAIL_SCOPE}`,
             expires_in: 3600, token_type: "Bearer" }));
+        }
+        if (req.url === "/health") {
+          wakeCalls++;
+          return res.end("{}");
+        }
+        if (gatewayErrors > 0) {
+          gatewayErrors--;
+          res.statusCode = 502;
+          res.setHeader("content-type", "text/html");
+          return res.end("<html>Bad Gateway</html>");
         }
         // Vigil GraphQL
         const body = JSON.parse(raw);
@@ -365,4 +377,13 @@ test("client ids issued before they were shortened still work", async () => {
     client_id: oldId, redirect_uri: CLIENT_REDIRECT,
   });
   assert.equal(r.status, 200);
+});
+
+test("a sleeping Vigil API is woken during sign-in and waited for", async () => {
+  const wakesBefore = wakeCalls;
+  gatewayErrors = 2;
+  const { access_token } = await signInAs("code-alice");
+  assert.ok(access_token);
+  assert.equal(gatewayErrors, 0, "both 502 answers were retried");
+  assert.ok(wakeCalls > wakesBefore, "/authorize wakes the API");
 });

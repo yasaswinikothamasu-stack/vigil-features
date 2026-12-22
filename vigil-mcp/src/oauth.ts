@@ -143,6 +143,8 @@ export class VigilOAuthProvider implements OAuthServerProvider {
       scopes: params.scopes,
       resource: params.resource?.href,
     };
+    // Google's screens take the user a while: use that time to wake the API.
+    new VigilClient(this.graphqlUrl, "", this.timeoutMs).wake();
     res.redirect(302, this.googleSignInUrl(this.sealer.seal("pending", pending, PENDING_TTL)));
   }
 

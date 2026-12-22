@@ -13,6 +13,12 @@ export class VigilApiError extends Error {
   }
 }
 
+// A sleeping Render instance takes about 40 s to wake and may answer 502/503 meanwhile.
+const DEFAULT_TIMEOUT_MS = 60_000;
+const WAKE_WINDOW_MS = 75_000;
+const RETRY_DELAY_MS = 2_000;
+const GATEWAY_ERRORS = [502, 503, 504];
+
 export interface Notification {
   senderEmail: string | null;
   senderName: string | null;
@@ -73,10 +79,37 @@ export class VigilClient {
   constructor(
     private readonly graphqlUrl: string,
     private readonly token: string,
-    private readonly timeoutMs = 30_000,
+    private readonly timeoutMs = DEFAULT_TIMEOUT_MS,
   ) {}
 
+  /** Starts waking a sleeping API without waiting for it. */
+  wake(): void {
+    fetch(new URL("/health", this.graphqlUrl), { signal: AbortSignal.timeout(this.timeoutMs) })
+      .then((res) => res.body?.cancel())
+      .catch(() => {}); // the real request reports any problem
+  }
+
+  /**
+   * Repeats a request while the host's gateway answers for an API that is still starting.
+   * Every operation here is safe to repeat.
+   */
   private async request<T>(query: string, variables: Record<string, unknown>, field: string): Promise<T> {
+    const giveUpAt = Date.now() + WAKE_WINDOW_MS;
+    for (;;) {
+      try {
+        return await this.send<T>(query, variables, field);
+      } catch (err) {
+        const starting = err instanceof VigilApiError && GATEWAY_ERRORS.includes(err.status ?? 0);
+        if (!starting) throw err;
+        if (Date.now() + RETRY_DELAY_MS > giveUpAt) {
+          throw new VigilApiError("Vigil is not responding right now. Please try again in a minute.", err.status);
+        }
+        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+      }
+    }
+  }
+
+  private async send<T>(query: string, variables: Record<string, unknown>, field: string): Promise<T> {
     let res: Response;
     try {
       res = await fetch(this.graphqlUrl, {

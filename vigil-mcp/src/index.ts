@@ -42,7 +42,7 @@ function graphqlUrlFromEnv(): string {
 }
 
 const graphqlUrl = graphqlUrlFromEnv();
-const timeoutMs = Number(process.env.VIGIL_TIMEOUT_MS) || 30_000;
+const timeoutMs = Number(process.env.VIGIL_TIMEOUT_MS) || undefined;
 
 async function runStdio() {
   const token = normalizeToken(process.env.VIGIL_USER_TOKEN);
