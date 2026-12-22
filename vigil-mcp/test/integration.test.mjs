@@ -75,7 +75,7 @@ function startFakes() {
 }
 
 async function waitForHealth() {
-  for (let i = 0; i < 50; i++) {
+  for (let i = 0; i < 300; i++) {
     try {
       if ((await fetch(`${MCP}/health`)).ok) return;
     } catch {}
@@ -317,4 +317,52 @@ test("unticking Gmail on Google's consent screen explains what is missing", asyn
   assert.equal(r.status, 403);
   assert.match(await r.text(), /Gmail access is needed/);
   assert.equal(graphqlCalls.length, before, "nothing is sent to Vigil");
+});
+
+test("client ids are short enough for clients that limit their length", async () => {
+  const r = await fetch(`${MCP}/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      client_name: "Squrell VAM", redirect_uris: ["https://app.squrell.ai/oauth/callback"],
+      grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none",
+    }),
+  });
+  const { client_id, client_name } = await r.json();
+  assert.ok(client_id.length <= 128, `client_id is ${client_id.length} characters`);
+  assert.equal(client_name, "Squrell VAM", "the response still echoes the registration");
+});
+
+test("a client registered with a secret must present it", async () => {
+  const r = await fetch(`${MCP}/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ client_name: "confidential", redirect_uris: [CLIENT_REDIRECT] }),
+  });
+  const { client_id, client_secret } = await r.json();
+  assert.ok(client_secret);
+  assert.ok(client_id.length <= 255, `client_id is ${client_id.length} characters`);
+  const { verifier, challenge } = pkce();
+  const back = new URL((await googleCallback(await startAuthorize(client_id, challenge), { code: "code-alice" })).headers.get("location"));
+  const params = {
+    grant_type: "authorization_code", code: back.searchParams.get("code"), code_verifier: verifier,
+    client_id, redirect_uri: CLIENT_REDIRECT,
+  };
+  assert.equal((await tokenRequest(params)).status, 400, "missing secret");
+  assert.equal((await tokenRequest({ ...params, client_secret: "wrong" })).status, 400, "wrong secret");
+  assert.equal((await tokenRequest({ ...params, client_secret })).status, 200);
+});
+
+test("client ids issued before they were shortened still work", async () => {
+  const { Sealer } = await import("../dist/seal.js");
+  const oldId = new Sealer("test-secret-test-secret-test-secret-1234").seal("client", {
+    client_name: "old", redirect_uris: [CLIENT_REDIRECT], token_endpoint_auth_method: "none", client_id_issued_at: 1,
+  });
+  const { verifier, challenge } = pkce();
+  const back = new URL((await googleCallback(await startAuthorize(oldId, challenge), { code: "code-alice" })).headers.get("location"));
+  const r = await tokenRequest({
+    grant_type: "authorization_code", code: back.searchParams.get("code"), code_verifier: verifier,
+    client_id: oldId, redirect_uri: CLIENT_REDIRECT,
+  });
+  assert.equal(r.status, 200);
 });

@@ -64,6 +64,13 @@ interface AccessPayload {
   resource?: string;
 }
 
+/** What a client_id carries. Short keys and only what is checked later: some clients reject long ids. */
+interface SealedClient {
+  r: string[]; // redirect_uris
+  s?: string; // client_secret
+  e?: number; // client_secret_expires_at
+}
+
 /** Reads the claims of a JWT without verifying it (the Vigil API verifies it on every call). */
 export function jwtClaims(jwt: string): { exp?: number; email?: string } {
   try {
@@ -100,13 +107,28 @@ export class VigilOAuthProvider implements OAuthServerProvider {
   get clientsStore(): OAuthRegisteredClientsStore {
     return {
       getClient: (clientId) => {
-        const data = this.sealer.unseal<Omit<OAuthClientInformationFull, "client_id">>("client", clientId);
-        return data ? ({ ...data, client_id: clientId } as OAuthClientInformationFull) : undefined;
+        const data = this.sealer.unseal<SealedClient | Omit<OAuthClientInformationFull, "client_id">>("client", clientId);
+        if (!data) return undefined;
+        // Ids issued before SealedClient hold the full registration; they stay valid.
+        if (!("r" in data)) return { ...data, client_id: clientId };
+        return {
+          client_id: clientId,
+          redirect_uris: data.r,
+          client_secret: data.s,
+          client_secret_expires_at: data.e,
+        };
       },
       registerClient: (client) => {
-        const issuedAt = Math.floor(Date.now() / 1000);
-        const info = { ...client, client_id_issued_at: issuedAt };
-        return { ...info, client_id: this.sealer.seal("client", info) } as OAuthClientInformationFull;
+        const sealed: SealedClient = {
+          r: client.redirect_uris,
+          s: client.client_secret,
+          e: client.client_secret_expires_at,
+        };
+        return {
+          ...client,
+          client_id_issued_at: Math.floor(Date.now() / 1000),
+          client_id: this.sealer.seal("client", sealed),
+        };
       },
     };
   }
