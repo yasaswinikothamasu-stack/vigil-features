@@ -387,3 +387,19 @@ test("a sleeping Vigil API is woken during sign-in and waited for", async () => 
   assert.equal(gatewayErrors, 0, "both 502 answers were retried");
   assert.ok(wakeCalls > wakesBefore, "/authorize wakes the API");
 });
+
+test("authorization codes are short enough for clients that limit their length", async () => {
+  const { code } = await signInAs("code-alice");
+  assert.ok(code.length <= 128, `code is ${code.length} characters`);
+});
+
+test("an authorization code only works for the client it was issued to", async () => {
+  const { verifier, challenge } = pkce();
+  const back = new URL((await googleCallback(await startAuthorize(await register(), challenge), { code: "code-alice" })).headers.get("location"));
+  // Ids are encrypted with a random IV, so registering again gives another client.
+  const r = await tokenRequest({
+    grant_type: "authorization_code", code: back.searchParams.get("code"), code_verifier: verifier,
+    client_id: await register(), redirect_uri: CLIENT_REDIRECT,
+  });
+  assert.equal(r.status, 400);
+});

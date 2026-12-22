@@ -31,7 +31,7 @@ vigil-mcp ──302 code──> MCP client ──/token──> access token ─�
   the API cannot use the refresh token.
 - The Google account's **verified email must equal the Vigil account's email** (`User.email`). Otherwise the
   user sees "No Vigil account for …".
-- No database: client ids, codes and access tokens are encrypted with `MCP_AUTH_SECRET`, so restarts don't
+- No database: client ids and access tokens are encrypted with `MCP_AUTH_SECRET`, so restarts don't
   log anyone out. The Vigil JWT inside an access token is not readable by the client. Access tokens last as
   long as the Vigil JWT (30 days); after that the client asks the user to sign in again.
 

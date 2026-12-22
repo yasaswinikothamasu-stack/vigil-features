@@ -7,10 +7,10 @@
  * account the user picks decides whose mailbox the tools read:
  *
  *   client -> /authorize -> Google sign-in -> /oauth/google/callback
- *          -> Vigil signInWithGoogle(idToken) -> Vigil JWT (sealed into the MCP code/token)
+ *          -> Vigil signInWithGoogle(idToken) -> Vigil JWT (sealed into the MCP access token)
  *          -> client redirect_uri?code=... -> /token -> access token -> POST /mcp
  */
-import { randomUUID } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import type { Request, Response } from "express";
 import { OAuth2Client } from "google-auth-library";
 import type { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
@@ -50,8 +50,7 @@ interface PendingSignIn {
 }
 
 interface CodePayload extends Omit<PendingSignIn, "state"> {
-  exp?: number;
-  jti: string;
+  expiresAt: number; // ms
   vigilJwt: string;
   email?: string;
 }
@@ -81,7 +80,11 @@ export function jwtClaims(jwt: string): { exp?: number; email?: string } {
 }
 
 export class VigilOAuthProvider implements OAuthServerProvider {
-  private readonly usedCodes = new Map<string, number>();
+  /**
+   * Codes waiting to be exchanged. They are kept in memory, not sealed like everything else, because
+   * some clients reject long codes. A restart in the seconds before the exchange means signing in again.
+   */
+  private readonly codes = new Map<string, CodePayload>();
 
   constructor(
     private readonly sealer: Sealer,
@@ -219,8 +222,11 @@ export class VigilOAuthProvider implements OAuthServerProvider {
     const vigilJwt = await this.vigilSession(String(req.query.code), res);
     if (!vigilJwt) return;
 
-    const code: CodePayload = {
-      jti: randomUUID(),
+    const now = Date.now();
+    for (const [key, { expiresAt }] of this.codes) if (expiresAt < now) this.codes.delete(key);
+    const code = randomBytes(32).toString("base64url");
+    this.codes.set(code, {
+      expiresAt: now + CODE_TTL * 1000,
       cid: pending.cid,
       redirectUri: pending.redirectUri,
       codeChallenge: pending.codeChallenge,
@@ -228,13 +234,13 @@ export class VigilOAuthProvider implements OAuthServerProvider {
       resource: pending.resource,
       vigilJwt,
       email: jwtClaims(vigilJwt).email,
-    };
-    back({ code: this.sealer.seal("code", code, CODE_TTL) });
+    });
+    back({ code });
   };
 
   private readCode(client: OAuthClientInformationFull, authorizationCode: string): CodePayload {
-    const code = this.sealer.unseal<CodePayload>("code", authorizationCode);
-    if (!code || code.cid !== shortHash(client.client_id)) {
+    const code = this.codes.get(authorizationCode);
+    if (!code || code.expiresAt < Date.now() || code.cid !== shortHash(client.client_id)) {
       throw new InvalidGrantError("Invalid or expired authorization code");
     }
     return code;
@@ -255,7 +261,7 @@ export class VigilOAuthProvider implements OAuthServerProvider {
     if (redirectUri && redirectUri !== code.redirectUri) {
       throw new InvalidGrantError("redirect_uri does not match the authorization request");
     }
-    this.markUsed(code.jti, code.exp ?? 0);
+    this.codes.delete(authorizationCode); // single use
 
     const { token, ttl } = this.issueAccessToken({
       cid: code.cid,
@@ -288,13 +294,5 @@ export class VigilOAuthProvider implements OAuthServerProvider {
       resource: access.resource ? new URL(access.resource) : undefined,
       extra: { vigilJwt: access.vigilJwt, email: access.email },
     };
-  }
-
-  /** Codes are single-use within their 5-minute life (per process). */
-  private markUsed(jti: string, exp: number) {
-    const now = Date.now() / 1000;
-    for (const [id, e] of this.usedCodes) if (e < now) this.usedCodes.delete(id);
-    if (this.usedCodes.has(jti)) throw new InvalidGrantError("Authorization code already used");
-    this.usedCodes.set(jti, exp);
   }
 }
