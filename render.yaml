@@ -50,7 +50,7 @@ services:
       - key: PUBLIC_URL
         sync: false # this service's own URL, e.g. https://vigil-mcp.onrender.com
       - key: GOOGLE_CLIENT_ID
-        sync: false # same value as the API's CLIENT_ID is fine
+        sync: false # must equal the CLIENT_ID of the API
       - key: GOOGLE_CLIENT_SECRET
         sync: false
       - key: MCP_AUTH_SECRET

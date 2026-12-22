@@ -23,16 +23,19 @@ Google ──/oauth/google/callback?code──> vigil-mcp ──signInWithGoogle
 vigil-mcp ──302 code──> MCP client ──/token──> access token ──POST /mcp──> tools act as that user
 ```
 
-- The Google link is built like the API's `getGmailConsentUrl` (same OAuth2 client style, `generateAuthUrl`),
-  but only asks for `openid email profile` with an account picker. Gmail access itself still comes from the
-  user's existing Vigil Gmail consent.
+- The Google link is built like the API's `getGmailConsentUrl`: account picker, then a consent screen for
+  `openid email profile` and read-only Gmail (`gmail.readonly`).
+- The MCP passes the Gmail refresh token to Vigil, which checks with Google that it belongs to the same account,
+  stores it in `UserOAuthTokens` and queues a mail sync. New users see results once the first sync finishes.
+- The MCP must use the **same Google OAuth client** as the API (`GOOGLE_CLIENT_ID` = the API's `CLIENT_ID`), or
+  the API cannot use the refresh token.
 - The Google account's **verified email must equal the Vigil account's email** (`User.email`). Otherwise the
   user sees "No Vigil account for …".
 - No database: client ids, codes and access tokens are encrypted with `MCP_AUTH_SECRET`, so restarts don't
   log anyone out. The Vigil JWT inside an access token is not readable by the client. Access tokens last as
   long as the Vigil JWT (30 days); after that the client asks the user to sign in again.
 
-The Vigil API side is the public mutation `signInWithGoogle(input: { idToken })` in
+The Vigil API side is the public mutation `signInWithGoogle(input: { idToken, gmailRefreshToken })` in
 `src/elastic-search/Search.Resolvers.ts`. It verifies the Google ID token (audience `GOOGLE_SIGNIN_CLIENT_IDS`,
 default `CLIENT_ID`) and returns the same session `signIn` does.
 
@@ -43,7 +46,9 @@ default `CLIENT_ID`) and returns the same session `signIn` does.
    If the OAuth consent screen is in *Testing* mode, only listed test users can sign in.
 2. **Env** — copy `.env.example` to `.env` and fill in `VIGIL_API_URL`, `PUBLIC_URL`, `GOOGLE_CLIENT_ID`,
    `GOOGLE_CLIENT_SECRET`, `MCP_AUTH_SECRET`.
-3. **Deploy the Vigil API** with the `signInWithGoogle` change, then this server.
+3. **Google consent screen**: add the `gmail.readonly` scope. It is a restricted scope, so a public app needs
+   Google verification. In *Testing* mode only listed test users can connect.
+4. **Deploy the Vigil API first**, then this server: an older API rejects `gmailRefreshToken`.
 
 ```powershell
 cd vigil-mcp
@@ -80,4 +85,4 @@ https://<your-vigil-mcp>.onrender.com/mcp
 - Stateless: `POST /mcp` only; `GET`/`DELETE /mcp` return 405.
 - Vigil resolvers swallow some errors (e.g. `getImportantNotifications` returns `count: 0` on a DB error), so an
   empty result is not always "nothing there".
-- Out of scope for v1: mutations, socket notifications, connecting Gmail from the MCP.
+- Out of scope for v1: mutations, socket notifications.

@@ -10,6 +10,7 @@ import { emailQueue, messageWorker } from "../utils/queue";
 import { ApolloCtx, ctxUser } from "../connect";
 import { setContext } from "../helpers/setContext.ts";
 import { ensureContactForSender } from "../functions";
+import { connectGmail, startGmailSync } from "../helpers/gmailConnection";
 import jwt from "jsonwebtoken";
 import { UserOAuthTokens } from "../models/UserOAuthTokens.ts";
 import { decrypt } from "dotenv";
@@ -609,7 +610,7 @@ export const resolvers = {
     // The Google account's verified email selects the Vigil user, i.e. whose mailbox is read.
     signInWithGoogle: async (
       _: any,
-      { input }: { input: { idToken: string } },
+      { input }: { input: { idToken: string; gmailRefreshToken?: string } },
       ctx: any
     ) => {
       const authCtx = { id: "system", profile: "SUPER_ADMIN" };
@@ -652,6 +653,13 @@ export const resolvers = {
         email: user.email,
       });
       await mercury.db.User.update({ _id: user.id }, { lastLoginAt: new Date() }, authCtx);
+      if (input.gmailRefreshToken) {
+        await connectGmail({ id: user.id, email: user.email }, input.gmailRefreshToken);
+        // Not awaited: signing in should not wait for, or fail because of, Redis.
+        startGmailSync(emailQueue, String(user.id)).catch((err) =>
+          console.error("Could not queue Gmail sync:", err.message)
+        );
+      }
       return { message: "Sign in successful", userId: user.id, token };
     },
     creatingContact: async (

@@ -119,6 +119,8 @@ input SignInInput {
 # Google ID token (JWT) from a Google sign-in, e.g. the vigil-mcp connect flow
 input GoogleSignInInput {
   idToken: String!
+  # Set when the user also granted Gmail access: stored so Vigil can sync their mail
+  gmailRefreshToken: String
 }
 
 type SignInResponse {

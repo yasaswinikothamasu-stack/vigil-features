@@ -129,11 +129,14 @@ export class VigilClient {
     return this.request<AssistantResponse | null>(ASK_ASSISTANT, { input }, "askAssistant");
   }
 
-  /** Public mutation: exchanges a Google ID token for the matching Vigil user's JWT. */
-  async signInWithGoogle(idToken: string): Promise<string> {
+  /**
+   * Public mutation: exchanges a Google ID token for the matching Vigil user's JWT.
+   * The Gmail refresh token is stored by Vigil, which then syncs that mailbox.
+   */
+  async signInWithGoogle(idToken: string, gmailRefreshToken: string): Promise<string> {
     const res = await this.request<{ token: string } | null>(
       SIGN_IN_WITH_GOOGLE,
-      { input: { idToken } },
+      { input: { idToken, gmailRefreshToken } },
       "signInWithGoogle",
     );
     if (!res?.token) throw new VigilApiError("Vigil did not return a session");

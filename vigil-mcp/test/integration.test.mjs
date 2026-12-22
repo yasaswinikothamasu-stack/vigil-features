@@ -18,7 +18,8 @@ const fakeJwt = (claims) => `${b64({ alg: "HS256" })}.${b64(claims)}.sig`;
 const ALICE_JWT = fakeJwt({ id: "u1", email: "alice@gmail.com", exp: Math.floor(Date.now() / 1000) + 30 * 86400 });
 
 // Google "code" -> Google ID token -> Vigil account
-const GOOGLE_CODES = { "code-alice": "idtoken-alice", "code-stranger": "idtoken-stranger" };
+const GOOGLE_CODES = { "code-alice": "idtoken-alice", "code-stranger": "idtoken-stranger", "code-no-gmail": "idtoken-alice" };
+const GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
 
 const graphqlCalls = [];
 let fake;
@@ -38,7 +39,9 @@ function startFakes() {
             res.statusCode = 400;
             return res.end(JSON.stringify({ error: "invalid_grant" }));
           }
-          return res.end(JSON.stringify({ access_token: "g", id_token: id, expires_in: 3600, token_type: "Bearer" }));
+          return res.end(JSON.stringify({ access_token: "g", id_token: id, refresh_token: "refresh-" + code,
+            scope: code === "code-no-gmail" ? "openid email profile" : `openid email profile ${GMAIL_SCOPE}`,
+            expires_in: 3600, token_type: "Bearer" }));
         }
         // Vigil GraphQL
         const body = JSON.parse(raw);
@@ -181,8 +184,9 @@ test("/authorize sends the user to Google sign-in with account picker", async ()
   assert.equal(googleUrl.pathname, "/google/auth");
   assert.equal(googleUrl.searchParams.get("client_id"), "google-client-id");
   assert.equal(googleUrl.searchParams.get("redirect_uri"), `${PUBLIC_URL}/oauth/google/callback`);
-  assert.equal(googleUrl.searchParams.get("scope"), "openid email profile");
-  assert.equal(googleUrl.searchParams.get("prompt"), "select_account");
+  assert.equal(googleUrl.searchParams.get("scope"), `openid email profile ${GMAIL_SCOPE}`);
+  assert.equal(googleUrl.searchParams.get("access_type"), "offline");
+  assert.equal(googleUrl.searchParams.get("prompt"), "select_account consent");
 });
 
 test("after Google sign-in the tools read that user's mailbox", async () => {
@@ -193,6 +197,7 @@ test("after Google sign-in the tools read that user's mailbox", async () => {
 
   const signIn = graphqlCalls.find((c) => c.body.query.includes("signInWithGoogle"));
   assert.equal(signIn.body.variables.input.idToken, "idtoken-alice");
+  assert.equal(signIn.body.variables.input.gmailRefreshToken, "refresh-code-alice", "Gmail access is handed to Vigil");
   assert.equal(signIn.auth, undefined, "signInWithGoogle is public");
 
   const client = await connect(access_token);
@@ -304,4 +309,12 @@ test("a standard MCP client discovers and completes the Google sign-in by itself
   const who = await client.callTool({ name: "get_connected_mailbox", arguments: {} });
   assert.equal(JSON.parse(who.content[0].text).email, "alice@gmail.com");
   await client.close();
+});
+
+test("unticking Gmail on Google's consent screen explains what is missing", async () => {
+  const before = graphqlCalls.length;
+  const r = await googleCallback(await startAuthorize(await register(), pkce().challenge), { code: "code-no-gmail" });
+  assert.equal(r.status, 403);
+  assert.match(await r.text(), /Gmail access is needed/);
+  assert.equal(graphqlCalls.length, before, "nothing is sent to Vigil");
 });

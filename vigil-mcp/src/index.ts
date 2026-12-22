@@ -77,6 +77,7 @@ async function runHttp() {
     },
     publicUrl,
     graphqlUrl,
+    timeoutMs,
   );
 
   const app = createMcpExpressApp({ host, allowedHosts: allowedHosts?.length ? allowedHosts : undefined });
@@ -101,6 +102,26 @@ async function runHttp() {
   const bearer = requireBearerAuth({
     verifier: provider,
     resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(mcpUrl),
+  });
+
+  // Browser-based MCP clients (e.g. the VAM web app) first POST /mcp without a token to read the
+  // 401 + WWW-Authenticate header that points at the OAuth metadata. Without CORS the browser blocks
+  // that call and the client only reports "Failed to fetch". The token itself is the auth, so any origin is fine.
+  app.use("/mcp", (req, res, next) => {
+    res.set({
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "POST, GET, DELETE, OPTIONS",
+      "Access-Control-Allow-Headers":
+        req.get("Access-Control-Request-Headers") || "Authorization, Content-Type, Accept, Mcp-Protocol-Version, Mcp-Session-Id",
+      "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id, Mcp-Protocol-Version",
+      "Access-Control-Max-Age": "86400",
+    });
+    if (req.get("Access-Control-Request-Private-Network")) res.set("Access-Control-Allow-Private-Network", "true");
+    if (req.method === "OPTIONS") {
+      res.sendStatus(204);
+      return;
+    }
+    next();
   });
 
   app.post("/mcp", bearer, async (req, res) => {

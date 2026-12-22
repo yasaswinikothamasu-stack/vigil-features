@@ -22,10 +22,12 @@ import {
   UnsupportedGrantTypeError,
 } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import type { OAuthClientInformationFull, OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
+import { sendMessagePage } from "./messagePage.js";
 import { Sealer, shortHash } from "./seal.js";
 import { VigilApiError, VigilClient } from "./vigilClient.js";
 
 export const GOOGLE_CALLBACK_PATH = "/oauth/google/callback";
+const GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
 const PENDING_TTL = 10 * 60; // user has 10 minutes to finish Google sign-in
 const CODE_TTL = 5 * 60;
 const DEFAULT_TOKEN_TTL = 7 * 24 * 3600;
@@ -71,9 +73,6 @@ export function jwtClaims(jwt: string): { exp?: number; email?: string } {
   }
 }
 
-const escapeHtml = (s: string) =>
-  s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
-
 export class VigilOAuthProvider implements OAuthServerProvider {
   private readonly usedCodes = new Map<string, number>();
 
@@ -82,6 +81,7 @@ export class VigilOAuthProvider implements OAuthServerProvider {
     private readonly google: GoogleOAuthConfig,
     private readonly publicUrl: URL,
     private readonly graphqlUrl: string,
+    private readonly timeoutMs?: number,
   ) {}
 
   private googleClient(): OAuth2Client {
@@ -121,19 +121,63 @@ export class VigilOAuthProvider implements OAuthServerProvider {
       scopes: params.scopes,
       resource: params.resource?.href,
     };
-    const url = this.googleClient().generateAuthUrl({
-      scope: ["openid", "email", "profile"],
-      prompt: "select_account", // let the user choose which Gmail account
-      state: this.sealer.seal("pending", pending, PENDING_TTL),
+    res.redirect(302, this.googleSignInUrl(this.sealer.seal("pending", pending, PENDING_TTL)));
+  }
+
+  private googleSignInUrl(state: string): string {
+    return this.googleClient().generateAuthUrl({
+      scope: ["openid", "email", "profile", GMAIL_SCOPE],
+      access_type: "offline", // Vigil keeps syncing the mailbox after this sign-in
+      prompt: "select_account consent", // pick the Gmail account; consent makes Google return a refresh token
+      state,
     });
-    res.redirect(302, url);
+  }
+
+  /** Google code -> ID token -> Vigil JWT. On failure sends the error page and returns undefined. */
+  private async vigilSession(googleCode: string, res: Response): Promise<string | undefined> {
+    let idToken: string | undefined;
+    let refreshToken: string | undefined;
+    let gmailGranted = false;
+    try {
+      const { tokens } = await this.googleClient().getToken(googleCode);
+      idToken = tokens.id_token ?? undefined;
+      refreshToken = tokens.refresh_token ?? undefined;
+      gmailGranted = (tokens.scope ?? "").split(" ").includes(GMAIL_SCOPE);
+    } catch (err) {
+      console.error("Google token exchange failed:", (err as Error).message);
+    }
+    // Google lets the user untick Gmail on the consent screen and still continue.
+    if (idToken && !gmailGranted) {
+      sendMessagePage(res, 403, "Gmail access is needed", "Vigil can't read your mail without it. Connect again and tick the Gmail permission on Google's screen.");
+      return undefined;
+    }
+    if (!idToken || !refreshToken) {
+      sendMessagePage(res, 502, "Google sign-in failed", "Please go back to your app and try again.");
+      return undefined;
+    }
+    try {
+      return await new VigilClient(this.graphqlUrl, "", this.timeoutMs).signInWithGoogle(idToken, refreshToken);
+    } catch (err) {
+      const msg = err instanceof VigilApiError ? err.message : "Could not reach Vigil.";
+      sendMessagePage(res, 403, "Could not connect Vigil", msg);
+      return undefined;
+    }
+  }
+
+  /** Seals an access token that lives as long as the Vigil JWT inside it. */
+  private issueAccessToken(access: AccessPayload): { token: string; ttl: number } {
+    const now = Math.floor(Date.now() / 1000);
+    const jwtExp = jwtClaims(access.vigilJwt).exp ?? now + DEFAULT_TOKEN_TTL;
+    const ttl = Math.max(60, jwtExp - now);
+    return { token: this.sealer.seal("access", access, ttl), ttl };
   }
 
   /** Step 2: Google redirects back here after the user signs in. */
   handleGoogleCallback = async (req: Request, res: Response): Promise<void> => {
-    const pending = this.sealer.unseal<PendingSignIn>("pending", String(req.query.state ?? ""));
+    const state = String(req.query.state ?? "");
+    const pending = this.sealer.unseal<PendingSignIn>("pending", state);
     if (!pending) {
-      res.status(400).type("html").send(page("Sign-in expired", "Please go back to your app and connect again."));
+      sendMessagePage(res, 400, "Sign-in expired", "Please go back to your app and connect again.");
       return;
     }
     const back = (params: Record<string, string>) => {
@@ -148,26 +192,8 @@ export class VigilOAuthProvider implements OAuthServerProvider {
       return;
     }
 
-    let idToken: string | undefined;
-    try {
-      const { tokens } = await this.googleClient().getToken(String(req.query.code));
-      idToken = tokens.id_token ?? undefined;
-    } catch (err) {
-      console.error("Google token exchange failed:", (err as Error).message);
-    }
-    if (!idToken) {
-      res.status(502).type("html").send(page("Google sign-in failed", "Please go back to your app and try again."));
-      return;
-    }
-
-    let vigilJwt: string;
-    try {
-      vigilJwt = await new VigilClient(this.graphqlUrl, "").signInWithGoogle(idToken);
-    } catch (err) {
-      const msg = err instanceof VigilApiError ? err.message : "Could not reach Vigil.";
-      res.status(403).type("html").send(page("Could not connect Vigil", msg));
-      return;
-    }
+    const vigilJwt = await this.vigilSession(String(req.query.code), res);
+    if (!vigilJwt) return;
 
     const code: CodePayload = {
       jti: randomUUID(),
@@ -207,18 +233,15 @@ export class VigilOAuthProvider implements OAuthServerProvider {
     }
     this.markUsed(code.jti, code.exp ?? 0);
 
-    const now = Math.floor(Date.now() / 1000);
-    const jwtExp = jwtClaims(code.vigilJwt).exp ?? now + DEFAULT_TOKEN_TTL;
-    const ttl = Math.max(60, jwtExp - now);
-    const access: AccessPayload = {
+    const { token, ttl } = this.issueAccessToken({
       cid: code.cid,
       vigilJwt: code.vigilJwt,
       email: code.email,
       scopes: code.scopes,
       resource: code.resource,
-    };
+    });
     return {
-      access_token: this.sealer.seal("access", access, ttl),
+      access_token: token,
       token_type: "Bearer",
       expires_in: ttl,
       scope: code.scopes?.join(" "),
@@ -250,12 +273,4 @@ export class VigilOAuthProvider implements OAuthServerProvider {
     if (this.usedCodes.has(jti)) throw new InvalidGrantError("Authorization code already used");
     this.usedCodes.set(jti, exp);
   }
-}
-
-function page(title: string, message: string) {
-  return `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(title)}</title>
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<style>body{font-family:system-ui,sans-serif;max-width:32rem;margin:15vh auto;padding:0 1.5rem;color:#222}
-h1{font-size:1.3rem}p{line-height:1.5;color:#444}</style></head>
-<body><h1>${escapeHtml(title)}</h1><p>${escapeHtml(message)}</p></body></html>`;
 }
