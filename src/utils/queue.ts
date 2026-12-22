@@ -55,14 +55,20 @@ function getEmailBody(payload: any): string {
 /** How many Gmail messages.get calls to run at once (quota-safe). */
 const GMAIL_FETCH_CONCURRENCY = 20;
 
+/** Returns null for a message deleted since it was listed, so one 404 does not stop the sync. */
 async function fetchMessageMetadata(gmail: any, messageId: string) {
-  const msgRes = await gmail.users.messages.get({
-    userId: "me",
-    id: messageId,
-    format: "metadata",
-    metadataHeaders: ["From", "Subject"],
-  });
-  return msgRes.data;
+  try {
+    const msgRes = await gmail.users.messages.get({
+      userId: "me",
+      id: messageId,
+      format: "metadata",
+      metadataHeaders: ["From", "Subject"],
+    });
+    return msgRes.data;
+  } catch (err: any) {
+    if (Number(err?.code ?? err?.response?.status) === 404) return null;
+    throw err;
+  }
 }
 
 /** Run async work in parallel chunks instead of one-by-one. */
@@ -311,6 +317,7 @@ async function fullBackfill({
       const msgData = msgDatas[i];
       const msgId = ids[i];
       processed++;
+      if (!msgData) continue;
 
       const { fromHeader, subject, sentAt, isRead, snippet, body } =
         parseMessageHeaders(msgData);
@@ -465,13 +472,19 @@ export const messageWorker = new Worker(
     return;
   }
     /* 5️⃣ Incremental sync using historyId */
-    let historyRes;
+    const history: any[] = [];
     try {
-      historyRes = await gmail.users.history.list({
-        userId: "me",
-        startHistoryId: syncState.lastHistoryId,
-        historyTypes: ["messageAdded"],
-      });
+      let pageToken: string | undefined;
+      do {
+        const historyRes: any = await gmail.users.history.list({
+          userId: "me",
+          startHistoryId: syncState.lastHistoryId,
+          historyTypes: ["messageAdded"],
+          pageToken,
+        });
+        history.push(...(historyRes.data.history || []));
+        pageToken = historyRes.data.nextPageToken || undefined;
+      } while (pageToken);
     } catch (err: any) {
       // history expired → re-initialize
       if (err.code === 404) {
@@ -490,7 +503,6 @@ export const messageWorker = new Worker(
       }
       throw err;
     }
-    const history = historyRes.data.history || [];
     let newestHistoryId = syncState.lastHistoryId;
 
     const addedIds: string[] = [];
@@ -514,6 +526,7 @@ export const messageWorker = new Worker(
     for (let i = 0; i < msgDatas.length; i++) {
       const msgData = msgDatas[i];
       const msgId = uniqueIds[i];
+      if (!msgData) continue;
 
       const { fromHeader, subject, sentAt, isRead, snippet, body } =
         parseMessageHeaders(msgData);
