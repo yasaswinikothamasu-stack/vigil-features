@@ -19,7 +19,8 @@ import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import {
   InvalidGrantError,
   InvalidTokenError,
-  UnsupportedGrantTypeError,
+  InvalidScopeError,
+  InvalidTargetError,
 } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import type { OAuthClientInformationFull, OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
 import { sendMessagePage } from "./messagePage.js";
@@ -191,12 +192,22 @@ export class VigilOAuthProvider implements OAuthServerProvider {
     }
   }
 
-  /** Seals an access token that lives as long as the Vigil JWT inside it. */
-  private issueAccessToken(access: AccessPayload): { token: string; ttl: number } {
+  /**
+   * Both tokens live as long as the Vigil JWT inside them: a refresh cannot outlast the Vigil session.
+   * The refresh token is issued because some clients refuse a sign-in without one.
+   */
+  private issueTokens(access: AccessPayload): OAuthTokens {
     const now = Math.floor(Date.now() / 1000);
     const jwtExp = jwtClaims(access.vigilJwt).exp ?? now + DEFAULT_TOKEN_TTL;
-    const ttl = Math.max(60, jwtExp - now);
-    return { token: this.sealer.seal("access", access, ttl), ttl };
+    const ttl = jwtExp - now;
+    if (ttl <= 0) throw new InvalidGrantError("The Vigil session has expired. Sign in with Google again.");
+    return {
+      access_token: this.sealer.seal("access", access, ttl),
+      refresh_token: this.sealer.seal("refresh", access, ttl),
+      token_type: "Bearer",
+      expires_in: ttl,
+      scope: access.scopes?.join(" "),
+    };
   }
 
   /** Step 2: Google redirects back here after the user signs in. */
@@ -263,23 +274,38 @@ export class VigilOAuthProvider implements OAuthServerProvider {
     }
     this.codes.delete(authorizationCode); // single use
 
-    const { token, ttl } = this.issueAccessToken({
+    return this.issueTokens({
       cid: code.cid,
       vigilJwt: code.vigilJwt,
       email: code.email,
       scopes: code.scopes,
       resource: code.resource,
     });
-    return {
-      access_token: token,
-      token_type: "Bearer",
-      expires_in: ttl,
-      scope: code.scopes?.join(" "),
-    };
   }
 
-  async exchangeRefreshToken(): Promise<OAuthTokens> {
-    throw new UnsupportedGrantTypeError("Refresh tokens are not issued; sign in with Google again.");
+  async exchangeRefreshToken(
+    client: OAuthClientInformationFull,
+    refreshToken: string,
+    scopes?: string[],
+    resource?: URL,
+  ): Promise<OAuthTokens> {
+    const session = this.sealer.unseal<AccessPayload>("refresh", refreshToken);
+    if (!session || session.cid !== shortHash(client.client_id)) {
+      throw new InvalidGrantError("Invalid or expired refresh token");
+    }
+    if (scopes?.some((scope) => !session.scopes?.includes(scope))) {
+      throw new InvalidScopeError("Cannot request more scopes than were granted");
+    }
+    if (resource && session.resource && resource.href !== session.resource) {
+      throw new InvalidTargetError("resource does not match the original sign-in");
+    }
+    return this.issueTokens({
+      cid: session.cid,
+      vigilJwt: session.vigilJwt,
+      email: session.email,
+      scopes: scopes ?? session.scopes,
+      resource: session.resource,
+    });
   }
 
   /** Every POST /mcp: turn the bearer token back into the user's Vigil JWT. */

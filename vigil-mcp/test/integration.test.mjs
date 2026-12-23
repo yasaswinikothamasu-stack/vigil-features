@@ -403,3 +403,32 @@ test("an authorization code only works for the client it was issued to", async (
   });
   assert.equal(r.status, 400);
 });
+
+test("sign-in returns a refresh token that gets a working access token", async () => {
+  const { refresh_token, clientId } = await signInAs("code-alice");
+  assert.ok(refresh_token, "clients such as Squrell require one");
+  const r = await tokenRequest({ grant_type: "refresh_token", refresh_token, client_id: clientId });
+  assert.equal(r.status, 200, await r.clone().text());
+  const fresh = await r.json();
+  assert.ok(fresh.refresh_token);
+  assert.ok(fresh.expires_in > 0);
+  const client = await connect(fresh.access_token);
+  const result = await client.callTool({ name: "get_unique_senders", arguments: {} });
+  assert.ok(!result.isError);
+  await client.close();
+});
+
+test("a refresh token cannot be misused", async () => {
+  const { refresh_token, access_token, clientId } = await signInAs("code-alice");
+  const status = async (params) => (await tokenRequest({ grant_type: "refresh_token", client_id: clientId, ...params })).status;
+  assert.equal(await status({ refresh_token, client_id: await register() }), 400, "another client");
+  assert.equal(await status({ refresh_token: access_token }), 400, "an access token is not a refresh token");
+  assert.equal(await status({ refresh_token: refresh_token.slice(0, -4) + "AAAA" }), 400, "tampered");
+  assert.equal(await status({ refresh_token, scope: "vigil.admin" }), 400, "more scopes");
+  const r = await fetch(`${MCP}/mcp`, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${refresh_token}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  });
+  assert.equal(r.status, 401, "a refresh token does not open /mcp");
+});

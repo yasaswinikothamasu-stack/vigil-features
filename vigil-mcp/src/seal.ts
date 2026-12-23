@@ -2,13 +2,13 @@
  * Stateless, tamper-proof, encrypted blobs (AES-256-GCM).
  *
  * vigil-mcp keeps no database: OAuth client ids, the pending Google sign-in
- * and access tokens are all sealed JSON. That way a restart
+ * and access and refresh tokens are all sealed JSON. That way a restart
  * (e.g. Render free tier waking up) does not log anybody out, and the Vigil JWT
  * inside a token is never readable by the client that holds it.
  */
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 
-export type SealKind = "client" | "pending" | "access";
+export type SealKind = "client" | "pending" | "access" | "refresh";
 
 export class Sealer {
   private readonly key: Buffer;
