@@ -1,6 +1,12 @@
 import { GoogleGenerativeAI } from "@google/generative-ai";
 
+/** AI is off by default, so no mail data reaches Gemini. AI_ENABLED=true turns it on. */
+export const aiEnabled = () => process.env.AI_ENABLED === "true";
+
 function getGeminiClient() {
+  if (!aiEnabled()) {
+    throw new Error("AI is turned off (AI_ENABLED is not true)");
+  }
   const apiKey =
     process.env.GEMINIAI_API_KEY || process.env.GEMINI_API_KEY;
   if (!apiKey) {

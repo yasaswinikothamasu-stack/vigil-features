@@ -1,7 +1,7 @@
 /** Plain error page shown in the browser when the Google sign-in cannot continue. */
 import type { Response } from "express";
 
-const escapeHtml = (s: string) =>
+export const escapeHtml = (s: string) =>
   s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
 export function sendMessagePage(res: Response, status: number, title: string, message: string) {

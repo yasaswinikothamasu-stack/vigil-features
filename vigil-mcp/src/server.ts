@@ -127,20 +127,5 @@ export function createVigilMcpServer(opts: {
       withClient(async (c) => summarizeSenders(await c.getUniqueSenders({ isEmail: true }), limit)),
   );
 
-  server.registerTool(
-    "ask_assistant",
-    {
-      title: "Ask the Vigil assistant",
-      description:
-        "Ask Vigil's AI assistant a question about the signed-in user's inbox that the other tools cannot answer, " +
-        "e.g. 'Anything urgent from my bank?'.",
-      inputSchema: {
-        question: z.string().trim().min(1).max(2000).describe("The question to ask."),
-      },
-      annotations: { title: "Ask the Vigil assistant", ...READ_ONLY, idempotentHint: false },
-    },
-    async ({ question }) => withClient((c) => c.askAssistant({ question })),
-  );
-
   return server;
 }

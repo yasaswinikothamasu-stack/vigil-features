@@ -6,7 +6,7 @@
  * Vigil API's getGmailConsentUrl (OAuth2 client + generateAuthUrl) — and the Google
  * account the user picks decides whose mailbox the tools read:
  *
- *   client -> /authorize -> Google sign-in -> /oauth/google/callback
+ *   client -> /authorize (what Vigil reads and why) -> Google sign-in -> /oauth/google/callback
  *          -> Vigil signInWithGoogle(idToken) -> Vigil JWT (sealed into the MCP access token)
  *          -> client redirect_uri?code=... -> /token -> access token -> POST /mcp
  */
@@ -23,6 +23,7 @@ import {
   InvalidTargetError,
 } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import type { OAuthClientInformationFull, OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
+import { sendConsentPage } from "./consentPage.js";
 import { sendMessagePage } from "./messagePage.js";
 import { Sealer, shortHash } from "./seal.js";
 import { VigilApiError, VigilClient } from "./vigilClient.js";
@@ -69,6 +70,14 @@ interface SealedClient {
   r: string[]; // redirect_uris
   s?: string; // client_secret
   e?: number; // client_secret_expires_at
+}
+
+/** The client's own address, carrying the result of the sign-in. */
+function clientUrl({ redirectUri, state }: PendingSignIn, params: Record<string, string>): string {
+  const url = new URL(redirectUri);
+  for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
+  if (state) url.searchParams.set("state", state);
+  return url.href;
 }
 
 /** Reads the claims of a JWT without verifying it (the Vigil API verifies it on every call). */
@@ -137,7 +146,7 @@ export class VigilOAuthProvider implements OAuthServerProvider {
     };
   }
 
-  /** Step 1: the MCP client sent the user here; forward them to Google sign-in. */
+  /** Step 1: the MCP client sent the user here; explain what Vigil reads, then on to Google sign-in. */
   async authorize(client: OAuthClientInformationFull, params: AuthorizationParams, res: Response): Promise<void> {
     const pending: PendingSignIn = {
       cid: shortHash(client.client_id),
@@ -147,9 +156,14 @@ export class VigilOAuthProvider implements OAuthServerProvider {
       scopes: params.scopes,
       resource: params.resource?.href,
     };
-    // Google's screens take the user a while: use that time to wake the API.
+    // Reading this and Google's screens takes the user a while: use that time to wake the API.
     new VigilClient(this.graphqlUrl, "", this.timeoutMs).wake();
-    res.redirect(302, this.googleSignInUrl(this.sealer.seal("pending", pending, PENDING_TTL)));
+    const app = new URL(params.redirectUri);
+    sendConsentPage(res, {
+      appName: app.host || app.protocol.replace(":", ""),
+      continueUrl: this.googleSignInUrl(this.sealer.seal("pending", pending, PENDING_TTL)),
+      cancelUrl: clientUrl(pending, { error: "access_denied", error_description: "The user cancelled" }),
+    });
   }
 
   private googleSignInUrl(state: string): string {
@@ -218,12 +232,7 @@ export class VigilOAuthProvider implements OAuthServerProvider {
       sendMessagePage(res, 400, "Sign-in expired", "Please go back to your app and connect again.");
       return;
     }
-    const back = (params: Record<string, string>) => {
-      const url = new URL(pending.redirectUri);
-      for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
-      if (pending.state) url.searchParams.set("state", pending.state);
-      res.redirect(302, url.href);
-    };
+    const back = (params: Record<string, string>) => res.redirect(302, clientUrl(pending, params));
 
     if (req.query.error || !req.query.code) {
       back({ error: "access_denied", error_description: "Google sign-in was cancelled" });

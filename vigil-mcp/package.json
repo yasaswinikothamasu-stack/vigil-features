@@ -1,7 +1,7 @@
 {
   "name": "vigil-mcp",
   "version": "0.1.0",
-  "description": "Read-only MCP server for the Vigil GraphQL API (notifications, unique senders, assistant)",
+  "description": "Read-only MCP server for the Vigil GraphQL API (notifications, unique senders)",
   "type": "module",
   "private": true,
   "main": "dist/index.js",

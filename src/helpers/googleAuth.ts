@@ -1,12 +1,8 @@
 import { google } from "googleapis";
-import mercury from "@mercury-js/core";
+import { loadGoogleTokens } from "./gmailTokens";
 export const buildGmailOAuthClient = async (userId: string) => {
-  const tokenRecord = await mercury.db.UserOAuthTokens.get(
-    { ownerUserId: userId, provider: "google" },
-    { id: "system", profile: "SUPER_ADMIN" }
-  );
-
-  if (!tokenRecord?.refreshToken) {
+  const tokens = await loadGoogleTokens(userId);
+  if (!tokens) {
     return null;
   }
   const oauth2Client = new google.auth.OAuth2(
@@ -16,7 +12,7 @@ export const buildGmailOAuthClient = async (userId: string) => {
   );
 
   oauth2Client.setCredentials({
-    refresh_token: tokenRecord.refreshToken
+    refresh_token: tokens.refreshToken
   });
   return oauth2Client;
 };

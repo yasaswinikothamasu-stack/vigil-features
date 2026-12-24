@@ -37,10 +37,6 @@ export interface SenderStats {
   emailCount: number | null;
 }
 
-export interface AssistantResponse {
-  message: string;
-}
-
 const GET_IMPORTANT_NOTIFICATIONS = /* GraphQL */ `
   query GetImportantNotifications($input: notificationInput) {
     getImportantNotifications(input: $input) {
@@ -53,12 +49,6 @@ const GET_IMPORTANT_NOTIFICATIONS = /* GraphQL */ `
 const GET_UNIQUE_GMAILS = /* GraphQL */ `
   query GetUniqueGmails($input: UniqueGmailInput!) {
     getUniquegmails(input: $input) { senderEmail senderName emailCount }
-  }
-`;
-
-const ASK_ASSISTANT = /* GraphQL */ `
-  query AskAssistant($input: AssistantInput!) {
-    askAssistant(input: $input) { message }
   }
 `;
 
@@ -156,10 +146,6 @@ export class VigilClient {
 
   getUniqueSenders(input: { isEmail: boolean }) {
     return this.request<SenderStats[] | null>(GET_UNIQUE_GMAILS, { input }, "getUniquegmails");
-  }
-
-  askAssistant(input: { question: string }) {
-    return this.request<AssistantResponse | null>(ASK_ASSISTANT, { input }, "askAssistant");
   }
 
   /**

@@ -74,8 +74,6 @@ function startFakes() {
           data = { getImportantNotifications: importantNotifications };
         } else if (q.includes("getUniquegmails")) {
           data = { getUniquegmails: uniqueSenders };
-        } else if (q.includes("askAssistant")) {
-          data = { askAssistant: { message: `You asked: ${body.variables.input.question}` } };
         }
         res.end(JSON.stringify({ data }));
       });
@@ -119,17 +117,25 @@ async function register() {
   return (await r.json()).client_id;
 }
 
-/** Runs /authorize and returns the Google sign-in URL the user is sent to. */
-async function startAuthorize(clientId, challenge) {
+const links = (html) => [...html.matchAll(/<a [^>]*href="([^"]+)"[^>]*>([^<]+)</g)]
+  .map(([, href, text]) => ({ text, url: new URL(href.replaceAll("&amp;", "&").replaceAll("&#39;", "'")) }));
+const linkTo = (html, text) => links(html).find((l) => l.text === text)?.url;
+
+/** Runs /authorize and returns the page that explains what Vigil reads. */
+async function openConsentPage(clientId, challenge) {
   const u = new URL(`${MCP}/authorize`);
   Object.entries({
     response_type: "code", client_id: clientId, redirect_uri: CLIENT_REDIRECT,
     code_challenge: challenge, code_challenge_method: "S256", state: "client-state",
   }).forEach(([k, v]) => u.searchParams.set(k, v));
   const r = await fetch(u, { redirect: "manual" });
-  assert.equal(r.status, 302);
-  return new URL(r.headers.get("location"));
+  assert.equal(r.status, 200);
+  return r.text();
 }
+
+/** Continues from that page: returns the Google sign-in URL behind its button. */
+const startAuthorize = async (clientId, challenge) =>
+  linkTo(await openConsentPage(clientId, challenge), "Continue to Google");
 
 /** Simulates Google redirecting the browser back to vigil-mcp. */
 const googleCallback = (googleUrl, params) =>
@@ -209,6 +215,18 @@ test("/authorize sends the user to Google sign-in with account picker", async ()
   assert.equal(googleUrl.searchParams.get("prompt"), "select_account consent");
 });
 
+test("before Google, a page says what Vigil reads, why, and which app receives it", async () => {
+  const html = await openConsentPage(await register(), pkce().challenge);
+  for (const text of ["Sender name", "Subject", "Date and time", "read or unread", "which ones are important", "content (body)"]) {
+    assert.ok(html.includes(text), text);
+  }
+  assert.ok(html.includes(`<strong>${new URL(CLIENT_REDIRECT).host}</strong>`), "names the app being connected");
+  const cancel = linkTo(html, "Cancel");
+  assert.equal(cancel.origin + cancel.pathname, CLIENT_REDIRECT);
+  assert.equal(cancel.searchParams.get("error"), "access_denied");
+  assert.equal(cancel.searchParams.get("state"), "client-state");
+});
+
 test("after Google sign-in the tools read that user's mailbox", async () => {
   const { access_token, token_type, expires_in } = await signInAs("code-alice");
   assert.equal(token_type, "Bearer");
@@ -223,7 +241,7 @@ test("after Google sign-in the tools read that user's mailbox", async () => {
   const client = await connect(access_token);
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map((t) => t.name).sort(),
-    ["ask_assistant", "get_connected_mailbox", "get_important_notifications", "get_unique_senders"]);
+    ["get_connected_mailbox", "get_important_notifications", "get_unique_senders"]);
   for (const t of tools) assert.equal(t.annotations?.readOnlyHint, true);
 
   const who = await client.callTool({ name: "get_connected_mailbox", arguments: {} });
@@ -240,8 +258,6 @@ test("after Google sign-in the tools read that user's mailbox", async () => {
   assert.equal(JSON.parse(s.content[0].text).senders[0].emailCount, 29);
   assert.deepEqual(graphqlCalls.at(-1).body.variables, { input: { isEmail: true } });
 
-  const a = await client.callTool({ name: "ask_assistant", arguments: { question: "Anything urgent?" } });
-  assert.equal(JSON.parse(a.content[0].text).message, "You asked: Anything urgent?");
   await client.close();
 });
 
@@ -319,7 +335,7 @@ test("a standard MCP client discovers and completes the Google sign-in by itself
 
   // The "browser": client's authorize URL -> Google -> back to vigil-mcp -> client redirect
   const toGoogle = await fetch(authUrl.href.replace(PUBLIC_URL, MCP), { redirect: "manual" });
-  const googleUrl = new URL(toGoogle.headers.get("location"));
+  const googleUrl = linkTo(await toGoogle.text(), "Continue to Google");
   assert.equal(googleUrl.pathname, "/google/auth");
   const back = new URL((await googleCallback(googleUrl, { code: "code-alice" })).headers.get("location"));
   await transport.finishAuth(back.searchParams.get("code"));

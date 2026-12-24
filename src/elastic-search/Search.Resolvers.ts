@@ -1,6 +1,6 @@
 import mercury from "@mercury-js/core";
 import bcrypt from "bcryptjs";
-import { askGemini } from "../utils/gemini.js";
+import { aiEnabled, askGemini } from "../utils/gemini.js";
 import { ObjectId } from "mongodb";
 import { redisConnection as redis} from "../utils/redis";
 import { sendOtpEmail } from "../utils/sendEmail";
@@ -10,7 +10,8 @@ import { emailQueue, messageWorker } from "../utils/queue";
 import { ApolloCtx, ctxUser } from "../connect";
 import { setContext } from "../helpers/setContext.ts";
 import { ensureContactForSender } from "../functions";
-import { connectGmail, startGmailSync } from "../helpers/gmailConnection";
+import { connectGmail, deleteGmailData, disconnectGmail, startGmailSync } from "../helpers/gmailConnection";
+import { gmailConsentPageUrl } from "../helpers/gmailConsentPage";
 import jwt from "jsonwebtoken";
 import { UserOAuthTokens } from "../models/UserOAuthTokens.ts";
 import { decrypt } from "dotenv";
@@ -36,25 +37,7 @@ export const resolvers = {
     if (!ctx.user?.id) {
       throw new GraphQLError("Unauthorized");
     }
-    const oauth2Client = new google.auth.OAuth2(
-      process.env.CLIENT_ID,
-      process.env.CLIENT_SECRET,
-      process.env.REDIRECT_URI
-    );
-    const url = oauth2Client.generateAuthUrl({
-      access_type: "offline",
-      prompt: "consent",
-      scope: [
-        "https://www.googleapis.com/auth/gmail.readonly",
-        "https://www.googleapis.com/auth/userinfo.email",
-        "openid",
-        "email",
-        "profile",
-        "https://www.googleapis.com/auth/gmail.modify",
-      ],
-      state: ctx.user.id, // VERY IMPORTANT
-    });
-    return {url};
+    return { url: gmailConsentPageUrl(ctx.user.id) };
     },
     getImportantNotifications: async (
     _: any,
@@ -63,7 +46,6 @@ export const resolvers = {
     ) => {
     try {
       const ownerUserId = ctx.user.id;
-      console.log(ownerUserId,"ownerrr..");
       const limit = input?.limit ?? 2;
       const minPriority = input?.minPriority ?? 0;
       const notifications = await mercury.db.Message.mongoModel.find(
@@ -93,7 +75,6 @@ export const resolvers = {
         })
         .limit(limit)
         .lean();
-      console.log(notifications,"notifications");
       return {
         count: notifications.length,
         notifications,
@@ -114,7 +95,8 @@ export const resolvers = {
       try {
       const ownerUserId = new mongoose.Types.ObjectId(ctx.user.id);
       const senderStats = await mercury.db.SenderStats.mongoModel.find({
-        ownerUserId
+        ownerUserId,
+        isActive: { $ne: false }, // hidden when Gmail is disconnected
       });
      return senderStats.map((stat:any)=>({
         senderEmail:stat.senderEmail,
@@ -181,14 +163,15 @@ export const resolvers = {
       { input }: { input: { question: string } },
       ctx: any
     ) => {
+        if (!aiEnabled()) {
+          throw new GraphQLError("The AI assistant is turned off.");
+        }
         const ownerUserId = ctx.user.id;
         const{question}=input
-        console.log(question,"question");
-        console.log(ownerUserId,"ownerUserId");
 
         const   senderStatsQuery =
           await mercury.db.SenderStats.mongoModel
-            .find({ ownerUserId })
+            .find({ ownerUserId, isActive: { $ne: false } })
             .sort({ emailCount: -1 })
             .limit(20)
             .lean();
@@ -204,6 +187,7 @@ export const resolvers = {
               await mercury.db.Message.mongoModel
                 .find({
                   ownerUserId,
+                  isDeleted: { $ne: true },
                   isRead: false
                 })
                 .sort({
@@ -264,7 +248,7 @@ export const resolvers = {
         const content = await askGemini(prompt);
         return { message: content };
       } catch (err) {
-        console.error("askAssistant Gemini error:", err);
+        console.error("askAssistant Gemini error:", (err as any)?.status ?? "unknown error");
         throw err;
       }
   },
@@ -408,7 +392,7 @@ export const resolvers = {
           sendOtpSms(normalizedPhone, otp),
         ]);
       } catch (err) {
-        console.error("OTP notification failed", err);
+        console.error("OTP notification failed:", (err as any)?.code ?? "unknown error");
       }
 
       return {
@@ -467,7 +451,7 @@ export const resolvers = {
       try {
         await Promise.all(sends);
       } catch (err) {
-        console.error("OTP resend notification failed", err);
+        console.error("OTP resend notification failed:", (err as any)?.code ?? "unknown error");
         throw new GraphQLError("Failed to send OTP. Please try again.");
       }
 
@@ -585,7 +569,6 @@ export const resolvers = {
       if (!isValid) {
         throw new Error("Invalid credentials");
       }
-      console.log(user);
       // --- CHANGED SECTION START ---
       // Using Mercury's built-in session management
       const token = ctx.base.Auth.createSession({
@@ -662,6 +645,30 @@ export const resolvers = {
       }
       return { message: "Sign in successful", userId: user.id, token };
     },
+    disconnectGmail: async (_: any, __: any, ctx: any) => {
+      if (!ctx.user?.id) {
+        throw new GraphQLError("Unauthorized");
+      }
+      await disconnectGmail(emailQueue, String(ctx.user.id));
+      return {
+        message:
+          "Gmail disconnected. Your mail data is hidden. Confirm to delete it permanently, or connect again to restore it.",
+      };
+    },
+    deleteGmailData: async (
+      _: any,
+      { input }: { input: { confirm: boolean } },
+      ctx: any
+    ) => {
+      if (!ctx.user?.id) {
+        throw new GraphQLError("Unauthorized");
+      }
+      if (!input.confirm) {
+        throw new GraphQLError("Please confirm that you want to delete your mail data permanently.");
+      }
+      await deleteGmailData(emailQueue, String(ctx.user.id));
+      return { message: "Your mail data was deleted permanently." };
+    },
     creatingContact: async (
       _: any,
       {
@@ -674,7 +681,6 @@ export const resolvers = {
       },
       ctx: any
     ) => {
-      console.log("Creating contacttt:", ctx);
       if (!ctx.user?.id) {
         throw new Error("Unauthorized");
       }
@@ -846,30 +852,24 @@ export const resolvers = {
         id: "system",
         profile: "SUPER_ADMIN",
       };
-      console.log("Fetching top priority notifications for user:",);
-      console.log("User ID:", ctx.user.id);
       // 1️⃣ Check message consent
       const user = await mercury.db.User.get(
         { _id: ctx.user.id },
         authCtx
       );
-      console.log("User details:", user);
       //const user = users[0];
       if (!user || !user.isMsgConsent) {
         return [];
       }
       const id = user.id;
-      console.log("User has given message consent.", id);
       // 2️⃣ Fetch candidate messages
       // Fetch more than limit so scoring makes sense
       const sevenDaysAgo = new Date(
         Date.now() - 7 * 24 * 60 * 60 * 1000
       );
-     console.log(id,"iddddd")
     
 
       const ownerUserId = new mongoose.Types.ObjectId(id);
-      console.log(ownerUserId);
       const messages = await mercury.db.Message.list(
         {
           ownerUserId,
@@ -882,7 +882,6 @@ export const resolvers = {
         { limit: 20 }
       );
 
-      console.log("Candidate messages:", messages);
       if (messages.length === 0) {
         return [];
       }
@@ -904,7 +903,6 @@ export const resolvers = {
           };
         })
       );
-      console.log("Scored messages:", scoredMessages)
 
       // 4️⃣ Sort by FINAL SCORE (descending)
       scoredMessages.sort(
@@ -1065,6 +1063,7 @@ return topMessages.map(top => ({
             const senderStats = await mercury.db.SenderStats.mongoModel.findOne({
               ownerUserId,
               senderEmail: email,
+              isActive: { $ne: false },
             });
 
             if (!senderStats) {
@@ -1110,6 +1109,7 @@ return topMessages.map(top => ({
           const senderStats = await mercury.db.SenderStats.mongoModel.findOne({
             ownerUserId,
             senderEmail: email,
+            isActive: { $ne: false },
           });
 
           if (!senderStats) return false;

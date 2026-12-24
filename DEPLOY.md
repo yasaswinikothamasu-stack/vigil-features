@@ -1,6 +1,6 @@
 # Deploy Vigil (free path) — Gemini, no Ollama
 
-Vigil uses **Google Gemini** for `askAssistant` and embeddings (`GEMINIAI_API_KEY`).  
+Vigil can use **Google Gemini** for `askAssistant` and embeddings (`GEMINIAI_API_KEY`). This is **off** unless `AI_ENABLED=true`.  
 You do **not** need a big VPS or Ollama for this path.
 
 ```
@@ -44,7 +44,9 @@ Pick one:
 | `PORT` | `10000` (Render sets this; app already reads `PORT`) |
 | `DB_URL` | Atlas URI |
 | `SECRET_TOKEN_KEY` | long random string |
-| `GEMINIAI_API_KEY` | your Gemini key |
+| `TOKEN_ENCRYPTION_KEY` | another random string, 32+ characters. The server does not start without it. Keep it: changing it means users must connect Gmail again |
+| `AI_ENABLED` | `true` only if you want the Gemini features |
+| `GEMINIAI_API_KEY` | your Gemini key (only with `AI_ENABLED=true`) |
 | `REDIS_HOST` | from Upstash/Render Redis |
 | `REDIS_PORT` | from provider |
 | `REDIS_PASSWORD` | if required |
@@ -95,6 +97,6 @@ Point a read-only MCP at:
 
 `https://YOUR-RENDER-URL/graphql`
 
-Tools: notifications, unique senders, `askAssistant` (Gemini behind the API). Agents never call Gemini or Ollama directly.
+Tools: notifications and unique senders. Agents never call Gemini or Ollama directly.
 
 This is implemented in [`vigil-mcp/`](vigil-mcp/README.md) and deployed as the `vigil-mcp` service in `render.yaml`.

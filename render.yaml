@@ -13,6 +13,10 @@ services:
         sync: false
       - key: SECRET_TOKEN_KEY
         generateValue: true
+      - key: TOKEN_ENCRYPTION_KEY # encrypts Google tokens; changing it means users must connect Gmail again
+        generateValue: true
+      - key: AI_ENABLED
+        value: "false"
       - key: GEMINIAI_API_KEY
         sync: false
       - key: REDIS_HOST

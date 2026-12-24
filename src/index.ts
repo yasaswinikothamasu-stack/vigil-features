@@ -16,6 +16,10 @@ import { setContext } from "./helpers/setContext";
 import { getCorsOptions } from "./helpers/cors";
 import { healthHandler, readyHandler } from "./helpers/health";
 import { emailQueue, messageWorker } from "./utils/queue";
+import { startGmailSync } from "./helpers/gmailConnection";
+import { CONSENT_PAGE_PATH, gmailConsentPageHandler } from "./helpers/gmailConsentPage";
+import { encryptStoredTokens, saveGoogleTokens } from "./helpers/gmailTokens";
+import { assertTokenKey } from "./helpers/tokenCrypto";
 import "./models";
 import "./profiles";
 import "./hooks";
@@ -70,6 +74,10 @@ mercury.connect(DB_URL);
 
 (async function startServer() {
   try {
+    assertTokenKey();
+    encryptStoredTokens()
+      .then((count) => count && console.log(`🔐 Encrypted ${count} stored Google tokens`))
+      .catch((err) => console.error("Could not encrypt stored Google tokens:", err.message));
     // 🔥 CREATE ONE HTTP SERVER
     const httpServer = http.createServer(app);
    // console.log("🚀 HTTP Server created",httpServer);
@@ -97,6 +105,7 @@ mercury.connect(DB_URL);
         context: async ({ req }) => await setContext(req),
       })
     );
+    app.get(CONSENT_PAGE_PATH, gmailConsentPageHandler);
     app.get("/auth/google/callback", async (req, res) => {
   try {
     const { code, state } = req.query;
@@ -144,71 +153,23 @@ mercury.connect(DB_URL);
         `Account mismatch. Logged in as ${user.email} but selected ${googleEmail}`
       );
     }
-    const updateEmailConsent =await mercury.db.User.mongoModel.updateOne(
+    await mercury.db.User.mongoModel.updateOne(
           { _id: userId },
           { $set: { isEmailConsent: true } });
-    console.log(updateEmailConsent);
-    // 4️⃣ Store / update tokens
-    const existingToken =
-      await mercury.db.UserOAuthTokens.mongoModel.findOne({
-        ownerUserId: userId,
-        provider: "google",
-      });
-
-    if (!existingToken) {
-      if (!tokens.refresh_token) {
-        throw new Error(
-          "First-time Google login must return refresh_token"
-        );
-      }
-
-      await mercury.db.UserOAuthTokens.create(
-        {
-          ownerUserId: userId,
-          provider: "google",
-          googleEmail, // ✅ STORE EMAIL
-          accessToken: tokens.access_token,
-          refreshToken: tokens.refresh_token,
-          scope: tokens.scope,
-          expiryDate: tokens.expiry_date
-            ? new Date(tokens.expiry_date)
-            : undefined,
-        },
-        { id: "system", profile: "SUPER_ADMIN" }
-      );
-    } else {
-      const updatePayload: any = {
-        accessToken: tokens.access_token,
-        scope: tokens.scope,
-        expiryDate: tokens.expiry_date
-          ? new Date(tokens.expiry_date)
-          : undefined,
-        googleEmail, // ✅ keep in sync
-      };
-
-      if (tokens.refresh_token) {
-        updatePayload.refreshToken = tokens.refresh_token;
-      }
-
-      await mercury.db.UserOAuthTokens.mongoModel.updateOne(
-        { ownerUserId: userId, provider: "google" },
-        { $set: updatePayload }
-      );
-    }
+    // 4️⃣ Store / update tokens (encrypted)
+    await saveGoogleTokens(userId, {
+      accessToken: tokens.access_token,
+      refreshToken: tokens.refresh_token,
+      scope: tokens.scope,
+      expiryDate: tokens.expiry_date ? new Date(tokens.expiry_date) : undefined,
+    });
 
     // 5️⃣ Start ingestion ONLY after validation
-    const emailjob = await emailQueue.add(
-      "email-ingestion",
-      { ownerUserId: userId },
-      {
-        jobId: `gmail-sync-${userId}`,
-        removeOnComplete: false,
-      }
-    );
-    console.log("emailjob---", emailjob.id);
+    await startGmailSync(emailQueue, userId);
     res.send("✅ Gmail connected successfully. Sync started.");
   } catch (err) {
-    console.error("OAuth callback error:", err);
+    // Only the message: the full error holds the Google client secret and sign-in code.
+    console.error("OAuth callback error:", (err as Error).message);
     res.status(500).send("Google OAuth failed");
   }
     });

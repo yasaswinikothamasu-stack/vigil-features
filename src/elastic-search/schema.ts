@@ -36,6 +36,10 @@ export const typeDefs = `
   verifyEmailOtp(input: VerifyEmailOtpInput!): VerifyOtpResponse!
   signIn(input: SignInInput!): SignInResponse!
   signInWithGoogle(input: GoogleSignInInput!): SignInResponse!
+  # Removes access at Google and hides the stored mail data. Connecting again brings it back.
+  disconnectGmail: GmailMessageResponse!
+  # Second step after disconnectGmail: deletes the hidden mail data for good.
+  deleteGmailData(input: DeleteGmailDataInput!): GmailMessageResponse!
   creatingEmailContact(input:ContactInput!):ContactInResponse!
   updatingEmailContact(input:UpdateContact!):String!
   creatingContact(input: CreateContactInput!): CreateContactResponse!
@@ -121,6 +125,15 @@ input GoogleSignInInput {
   idToken: String!
   # Set when the user also granted Gmail access: stored so Vigil can sync their mail
   gmailRefreshToken: String
+}
+
+input DeleteGmailDataInput {
+  # Must be true: send it only after the user confirms, because this cannot be undone.
+  confirm: Boolean!
+}
+
+type GmailMessageResponse {
+  message: String!
 }
 
 type SignInResponse {

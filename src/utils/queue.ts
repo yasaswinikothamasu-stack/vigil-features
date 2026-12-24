@@ -2,6 +2,7 @@ import { Worker, Queue } from "bullmq";
 import mercury from "@mercury-js/core";
 import { google } from "googleapis";
 import { redisConnection } from "../utils/redis";
+import { hasGoogleTokens, loadGoogleTokens } from "../helpers/gmailTokens";
 import {calculatePriorityScore,detectCategory,emailcalculatePriorityScore} from "../functions/calcPriorityScore"
 import { Body } from "twilio/lib/twiml/MessagingResponse";
 /* ─────────────────────────────────────
@@ -26,32 +27,6 @@ function parseFrom(fromHeader: string): {
 
   return { senderEmail, senderName };
 }
-function getEmailBody(payload: any): string {
-  let body = "";
-
-  if (payload.parts) {
-    for (const part of payload.parts) {
-      if (part.mimeType === "text/plain" && part.body?.data) {
-        body += Buffer.from(
-          part.body.data,
-          "base64"
-        ).toString("utf-8");
-      }
-
-      if (part.parts) {
-        body += getEmailBody(part);
-      }
-    }
-  } else if (payload.body?.data) {
-    body += Buffer.from(
-      payload.body.data,
-      "base64"
-    ).toString("utf-8");
-  }
-
-  return body;
-}
-
 /** How many Gmail messages.get calls to run at once (quota-safe). */
 const GMAIL_FETCH_CONCURRENCY = 20;
 
@@ -63,6 +38,8 @@ async function fetchMessageMetadata(gmail: any, messageId: string) {
       id: messageId,
       format: "metadata",
       metadataHeaders: ["From", "Subject"],
+      // Leaves out the snippet, a preview of the body that Gmail otherwise adds: Vigil never reads content.
+      fields: "id,threadId,labelIds,internalDate,payload/headers",
     });
     return msgRes.data;
   } catch (err: any) {
@@ -98,10 +75,7 @@ function parseMessageHeaders(msgData: any) {
     headers.find((h: any) => h.name === "Subject")?.value || "";
   const sentAt = new Date(Number(msgData.internalDate));
   const isRead = !msgData.labelIds?.includes("UNREAD");
-  const snippet = msgData.snippet || "";
-  // metadata format usually has no body; keep helper for compatibility
-  const body = getEmailBody(msgData.payload);
-  return { fromHeader, subject, sentAt, isRead, snippet, body };
+  return { fromHeader, subject, sentAt, isRead };
 }
 
 /* ─────────────────────────────────────
@@ -285,6 +259,9 @@ async function fullBackfill({
       console.log("🛑 Backfill stopped: maxMessages reached");
       break;
     }
+    if (!(await hasGoogleTokens(ownerUserId))) {
+      throw new Error("Gmail was disconnected");
+    }
 
     const listStarted = Date.now();
     const listRes = await gmail.users.messages.list({
@@ -319,15 +296,14 @@ async function fullBackfill({
       processed++;
       if (!msgData) continue;
 
-      const { fromHeader, subject, sentAt, isRead, snippet, body } =
-        parseMessageHeaders(msgData);
+      const { fromHeader, subject, sentAt, isRead } = parseMessageHeaders(msgData);
       if (!fromHeader) continue;
 
       const { senderEmail, senderName } = parseFrom(fromHeader);
       const category = detectCategory(
         senderEmail,
         subject,
-        `${snippet} ${body}`
+        ""
       );
 
       const existingMessage =
@@ -409,13 +385,8 @@ export const messageWorker = new Worker(
     const { ownerUserId } = job.data;
 
     /* 1️⃣ Load OAuth tokens */
-    const tokenDoc =
-      await mercury.db.UserOAuthTokens.mongoModel.findOne({
-        ownerUserId,
-        provider: "google",
-      });
-
-    if (!tokenDoc?.accessToken) {
+    const tokens = await loadGoogleTokens(ownerUserId);
+    if (!tokens) {
       throw new Error("No Google OAuth tokens found");
     }
 
@@ -427,8 +398,8 @@ export const messageWorker = new Worker(
     );
 
     auth.setCredentials({
-      access_token: tokenDoc.accessToken,
-      refresh_token: tokenDoc.refreshToken,
+      access_token: tokens.accessToken,
+      refresh_token: tokens.refreshToken,
     });
     const gmail = google.gmail({ version: "v1", auth });
 
@@ -456,7 +427,6 @@ export const messageWorker = new Worker(
       maxMessages: 5000,
     });
     const profile = await gmail.users.getProfile({ userId: "me" });
-    console.log("getProfile success",profile);
     await mercury.db.EmailSyncState.mongoModel.updateOne(
       { ownerUserId },
       {
@@ -491,7 +461,6 @@ export const messageWorker = new Worker(
         const profile = await gmail.users.getProfile({
           userId: "me",
         });
-        console.log(profile,"profile");
 
         await mercury.db.EmailSyncState.mongoModel.updateOne(
           { ownerUserId },
@@ -528,8 +497,7 @@ export const messageWorker = new Worker(
       const msgId = uniqueIds[i];
       if (!msgData) continue;
 
-      const { fromHeader, subject, sentAt, isRead, snippet, body } =
-        parseMessageHeaders(msgData);
+      const { fromHeader, subject, sentAt, isRead } = parseMessageHeaders(msgData);
       if (!fromHeader) continue;
 
       const { senderEmail, senderName } = parseFrom(fromHeader);
@@ -568,7 +536,7 @@ export const messageWorker = new Worker(
         const priorityScore = emailcalculatePriorityScore(
           relationship,
           subject,
-          body,
+          "",
           senderEmail
         );
 
@@ -589,7 +557,7 @@ export const messageWorker = new Worker(
         const category = detectCategory(
           senderEmail,
           subject,
-          `${snippet} ${body}`
+          ""
         );
 
         await mercury.db.SenderStats.mongoModel.findOneAndUpdate(

@@ -9,7 +9,6 @@ account they pick decides **whose mail the tools return**.
 | `get_connected_mailbox` | — (from the sign-in) | — |
 | `get_important_notifications` | `getImportantNotifications` | `limit?` (1–50, default 10), `minPriority?`. Long subjects are shortened |
 | `get_unique_senders` | `getUniquegmails` | `limit?` (1–1000, default 25). Most emails first, with totals for the whole mailbox |
-| `ask_assistant` | `askAssistant` | `question` |
 
 Every tool maps to one fixed query; the model never sends raw GraphQL.
 
@@ -17,7 +16,7 @@ Every tool maps to one fixed query; the model never sends raw GraphQL.
 
 ```
 MCP client ──POST /mcp──> 401 + OAuth metadata
-           ──/register, /authorize──> vigil-mcp ──302──> Google sign-in (pick account)
+           ──/register, /authorize──> vigil-mcp: page saying what Vigil reads and why ──> Google sign-in (pick account)
 Google ──/oauth/google/callback?code──> vigil-mcp ──signInWithGoogle(idToken)──> Vigil API
                                          (finds the Vigil user with that Gmail, returns their JWT)
 vigil-mcp ──302 code──> MCP client ──/token──> access token ──POST /mcp──> tools act as that user

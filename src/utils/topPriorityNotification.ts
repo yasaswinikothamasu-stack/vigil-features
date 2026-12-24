@@ -154,7 +154,6 @@ scored.sort((a, b) => b.finalScore - a.finalScore);
   // 🧠 decision
   console.log("🔥 TOP PRIORITY MESSAGE:", {
     messageId: top.message._id,
-    sender: top.message.senderName,
     finalScore: top.finalScore,
   });
 
