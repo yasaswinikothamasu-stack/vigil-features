@@ -7,8 +7,8 @@ account they pick decides **whose mail the tools return**.
 | MCP tool | Vigil GraphQL | Inputs |
 | --- | --- | --- |
 | `get_connected_mailbox` | — (from the sign-in) | — |
-| `get_important_notifications` | `getImportantNotifications` | `limit?` (1–50), `minPriority?` |
-| `get_unique_senders` | `getUniquegmails` | `isEmail?` (default `true`) |
+| `get_important_notifications` | `getImportantNotifications` | `limit?` (1–50, default 10), `minPriority?`. Long subjects are shortened |
+| `get_unique_senders` | `getUniquegmails` | `limit?` (1–1000, default 25). Most emails first, with totals for the whole mailbox |
 | `ask_assistant` | `askAssistant` | `question` |
 
 Every tool maps to one fixed query; the model never sends raw GraphQL.

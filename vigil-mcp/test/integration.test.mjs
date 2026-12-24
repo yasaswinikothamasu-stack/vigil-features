@@ -71,11 +71,9 @@ function startFakes() {
         }
         let data;
         if (q.includes("getImportantNotifications")) {
-          data = { getImportantNotifications: { count: 1, notifications: [
-            { senderEmail: "boss@corp.com", senderName: "Boss", subject: "Urgent", priorityScore: 90 },
-          ] } };
+          data = { getImportantNotifications: importantNotifications };
         } else if (q.includes("getUniquegmails")) {
-          data = { getUniquegmails: [{ senderEmail: "a@b.com", senderName: "A", emailCount: 7 }] };
+          data = { getUniquegmails: uniqueSenders };
         } else if (q.includes("askAssistant")) {
           data = { askAssistant: { message: `You asked: ${body.variables.input.question}` } };
         }
@@ -85,6 +83,16 @@ function startFakes() {
     srv.listen(0, "127.0.0.1", () => resolve(srv));
   });
 }
+
+// 30 senders in no useful order, one without a count; the API returns null when its query fails.
+const SENDERS = Array.from({ length: 30 }, (_, i) => ({
+  senderEmail: `s${i}@example.com`, senderName: `Sender ${i}`, emailCount: i === 4 ? null : (i * 7) % 30,
+}));
+let uniqueSenders = SENDERS;
+const NOTIFICATIONS = { count: 1, notifications: [
+  { senderEmail: "boss@corp.com", senderName: "Boss", subject: "Urgent", priorityScore: 90 },
+] };
+let importantNotifications = NOTIFICATIONS;
 
 async function waitForHealth() {
   for (let i = 0; i < 300; i++) {
@@ -229,7 +237,7 @@ test("after Google sign-in the tools read that user's mailbox", async () => {
   assert.deepEqual(last.body.variables, { input: { limit: 5, minPriority: 50 } });
 
   const s = await client.callTool({ name: "get_unique_senders", arguments: {} });
-  assert.equal(JSON.parse(s.content[0].text)[0].emailCount, 7);
+  assert.equal(JSON.parse(s.content[0].text).senders[0].emailCount, 29);
   assert.deepEqual(graphqlCalls.at(-1).body.variables, { input: { isEmail: true } });
 
   const a = await client.callTool({ name: "ask_assistant", arguments: { question: "Anything urgent?" } });
@@ -431,4 +439,72 @@ test("a refresh token cannot be misused", async () => {
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
   });
   assert.equal(r.status, 401, "a refresh token does not open /mcp");
+});
+
+// One sign-in for the tests below: the server allows 20 client registrations an hour.
+let aliceSession;
+const aliceToken = async () => (await (aliceSession ??= signInAs("code-alice"))).access_token;
+
+test("unique senders are sorted and shortened, with totals for the whole mailbox", async () => {
+  const client = await connect(await aliceToken());
+  const call = (args) => client.callTool({ name: "get_unique_senders", arguments: args });
+  const read = async (args) => JSON.parse((await call(args)).content[0].text);
+  const counts = (r) => r.senders.map((s) => s.emailCount ?? 0);
+  const emails = SENDERS.reduce((sum, s) => sum + (s.emailCount ?? 0), 0);
+
+  const top = await read({});
+  assert.equal(top.senders.length, 25);
+  assert.equal(top.totalSenders, 30);
+  assert.equal(top.totalEmails, emails);
+  assert.deepEqual(counts(top), [...counts(top)].sort((a, b) => b - a));
+  assert.equal(top.senders[0].emailCount, 29);
+
+  const three = await read({ limit: 3 });
+  assert.deepEqual(counts(three), [29, 27, 26]);
+  assert.equal(three.totalSenders, 30);
+
+  const all = await read({ limit: 1000 });
+  assert.equal(all.senders.length, 30, "the full list is still available");
+  assert.equal((await call({ limit: 0 })).isError, true);
+  await client.close();
+});
+
+test("unique senders: an empty mailbox and a failed lookup are told apart", async () => {
+  const client = await connect(await aliceToken());
+  const call = () => client.callTool({ name: "get_unique_senders", arguments: {} });
+  try {
+    uniqueSenders = [];
+    assert.deepEqual(JSON.parse((await call()).content[0].text), { totalSenders: 0, totalEmails: 0, senders: [] });
+    uniqueSenders = null;
+    const failed = await call();
+    assert.equal(failed.isError, true);
+    assert.match(failed.content[0].text, /could not load the senders/);
+  } finally {
+    uniqueSenders = SENDERS;
+    await client.close();
+  }
+});
+
+test("notifications are kept short and ask Vigil for 10 by default", async () => {
+  const client = await connect(await aliceToken());
+  const call = (args) => client.callTool({ name: "get_important_notifications", arguments: args });
+  const sent = () => graphqlCalls.filter((c) => c.body.query.includes("getImportantNotifications")).at(-1).body.variables.input;
+  const item = (subject) => ({ senderEmail: "a@b.com", senderName: "A", subject, priorityScore: 5 });
+  try {
+    importantNotifications = { count: 3, notifications: [item("🎉".repeat(300)), item("Hello\n   there"), item(null)] };
+    const text = (await call({})).content[0].text;
+    const subjects = JSON.parse(text).notifications.map((n) => n.subject);
+    assert.equal([...subjects[0]].length, 120);
+    assert.ok(subjects[0].endsWith("🎉…"), "emoji are not cut in half");
+    assert.deepEqual(subjects.slice(1), ["Hello there", null]);
+    assert.ok(!text.includes("\n"), "no indentation");
+    assert.equal(sent().limit, 10);
+    await call({ limit: 3, minPriority: 50 });
+    assert.deepEqual(sent(), { limit: 3, minPriority: 50 });
+    importantNotifications = null;
+    assert.equal((await call({})).isError, true);
+  } finally {
+    importantNotifications = NOTIFICATIONS;
+    await client.close();
+  }
 });
