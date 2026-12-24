@@ -25,14 +25,14 @@ h1{font-size:1.5rem}h2{font-size:1.05rem;margin-bottom:.3rem}p,ul{margin-top:.3r
 <p>Vigil reads a few details about each email to work out which ones are important and which are not.</p>
 <h2>What Vigil reads and stores</h2>
 <ul><li>Sender name and email address</li><li>Subject</li><li>Date and time</li><li>Whether it is read or unread</li></ul>
-<p>This covers the last 6 months of mail and new mail. Vigil also keeps Gmail's message IDs so that no email is counted twice.</p>
+<p>This covers the last 6 months of mail and new mail. Anything older than 6 months is deleted automatically. Vigil also keeps Gmail's message IDs so that no email is counted twice.</p>
 <h2>What Vigil does not access</h2>
 <ul><li>The content (body) of your emails</li><li>Attachments</li></ul>
 <p>Vigil cannot send, change or delete your mail.</p>
 <h2>Who receives it</h2>
 <p>You are connecting Vigil to <strong>${app}</strong>. When you ask it about your mail, Vigil sends it senders, subjects, importance scores and email counts, and its AI model reads them.</p>
 <h2>On the next screen</h2>
-<p>Google describes the permission more broadly, as viewing your email messages, because its read-only permission covers the whole mailbox. Vigil only requests the details listed above.</p>
+<p>Google asks you to let Vigil view email details such as labels and headers, but not the email body. With this permission, Google itself blocks access to the content of your emails.</p>
 <p>You can remove access at any time in your <a href="https://myaccount.google.com/connections">Google Account</a>.</p>
 <a class="go" href="${escapeHtml(opts.continueUrl)}">Continue to Google</a> <a href="${escapeHtml(opts.cancelUrl)}">Cancel</a>
 </body></html>`);

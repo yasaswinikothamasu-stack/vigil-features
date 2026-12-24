@@ -23,7 +23,7 @@ vigil-mcp ──302 code──> MCP client ──/token──> access token ─�
 ```
 
 - The Google link is built like the API's `getGmailConsentUrl`: account picker, then a consent screen for
-  `openid email profile` and read-only Gmail (`gmail.readonly`).
+  `openid email profile` and Gmail headers and labels (`gmail.metadata`, which gives no access to the email body).
 - The MCP passes the Gmail refresh token to Vigil, which checks with Google that it belongs to the same account,
   stores it in `UserOAuthTokens` and queues a mail sync. New users see results once the first sync finishes.
 - The MCP must use the **same Google OAuth client** as the API (`GOOGLE_CLIENT_ID` = the API's `CLIENT_ID`), or
@@ -45,7 +45,7 @@ default `CLIENT_ID`) and returns the same session `signIn` does.
    If the OAuth consent screen is in *Testing* mode, only listed test users can sign in.
 2. **Env** — copy `.env.example` to `.env` and fill in `VIGIL_API_URL`, `PUBLIC_URL`, `GOOGLE_CLIENT_ID`,
    `GOOGLE_CLIENT_SECRET`, `MCP_AUTH_SECRET`.
-3. **Google consent screen**: add the `gmail.readonly` scope. It is a restricted scope, so a public app needs
+3. **Google consent screen**: add the `gmail.metadata` scope. It is a restricted scope, so a public app needs
    Google verification. In *Testing* mode only listed test users can connect.
 4. **Deploy the Vigil API first**, then this server: an older API rejects `gmailRefreshToken`.
 

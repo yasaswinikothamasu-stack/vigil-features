@@ -18,6 +18,7 @@ import { healthHandler, readyHandler } from "./helpers/health";
 import { emailQueue, messageWorker } from "./utils/queue";
 import { startGmailSync } from "./helpers/gmailConnection";
 import { CONSENT_PAGE_PATH, gmailConsentPageHandler } from "./helpers/gmailConsentPage";
+import { startMailRetention } from "./helpers/gmailData";
 import { encryptStoredTokens, saveGoogleTokens } from "./helpers/gmailTokens";
 import { assertTokenKey } from "./helpers/tokenCrypto";
 import "./models";
@@ -78,6 +79,7 @@ mercury.connect(DB_URL);
     encryptStoredTokens()
       .then((count) => count && console.log(`🔐 Encrypted ${count} stored Google tokens`))
       .catch((err) => console.error("Could not encrypt stored Google tokens:", err.message));
+    startMailRetention();
     // 🔥 CREATE ONE HTTP SERVER
     const httpServer = http.createServer(app);
    // console.log("🚀 HTTP Server created",httpServer);

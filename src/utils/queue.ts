@@ -3,6 +3,7 @@ import mercury from "@mercury-js/core";
 import { google } from "googleapis";
 import { redisConnection } from "../utils/redis";
 import { hasGoogleTokens, loadGoogleTokens } from "../helpers/gmailTokens";
+import { deleteEmail, mailCutoff } from "../helpers/gmailData";
 import {calculatePriorityScore,detectCategory,emailcalculatePriorityScore} from "../functions/calcPriorityScore"
 import { Body } from "twilio/lib/twiml/MessagingResponse";
 /* ─────────────────────────────────────
@@ -225,30 +226,111 @@ function parseMessageHeaders(msgData: any) {
 
 //   console.log("✅ One-time backfill completed");
 // }
+type ContactInfo = { _id: unknown; relationship?: string };
+
+const loadContacts = async (ownerUserId: string): Promise<Map<string, ContactInfo>> => {
+  const contacts = await mercury.db.Contact.mongoModel
+    .find({ ownerUserId }, { primaryEmail: 1, relationship: 1 })
+    .lean();
+  return new Map(contacts.map((c: any) => [c.primaryEmail, c]));
+};
+
+/**
+ * Makes the stored email match Gmail: stores a new one with its score, updates read or unread,
+ * and removes one that was deleted. msgData is null when Gmail no longer has it.
+ */
+async function saveMessage(ownerUserId: string, msgId: string, msgData: any, contacts: Map<string, ContactInfo>) {
+  // Deleting in Gmail moves mail to the trash first.
+  if (!msgData || msgData.labelIds?.some((label: string) => label === "TRASH" || label === "SPAM")) {
+    await deleteEmail(ownerUserId, msgId);
+    return;
+  }
+  const { fromHeader, subject, sentAt, isRead } = parseMessageHeaders(msgData);
+  if (!fromHeader || sentAt < mailCutoff()) return;
+
+  const { senderEmail, senderName } = parseFrom(fromHeader);
+  const contact = contacts.get(senderEmail);
+  const contactId = contact ? { contactId: contact._id } : {};
+
+  const existingMessage = await mercury.db.Message.mongoModel.findOneAndUpdate(
+    { ownerUserId, channel: "EMAIL", messageId: msgId },
+    {
+      $setOnInsert: {
+        ownerUserId,
+        channel: "EMAIL",
+        messageId: msgId,
+        threadId: msgData.threadId,
+        senderEmail,
+        senderName,
+        subject,
+        sent_at: sentAt,
+        isRead,
+        priorityScore: emailcalculatePriorityScore(contact?.relationship ?? "STRANGER", subject, "", senderEmail),
+        ...contactId,
+      },
+    },
+    { upsert: true, new: false }
+  );
+  const sender = { ownerUserId, senderEmail };
+  if (existingMessage) {
+    // Matching the old status counts a change once, even if two syncs see it.
+    const { modifiedCount } = await mercury.db.Message.mongoModel.updateOne(
+      { ownerUserId, channel: "EMAIL", messageId: msgId, isRead: !isRead },
+      { $set: { isRead } }
+    );
+    if (modifiedCount) {
+      await mercury.db.SenderStats.mongoModel.updateOne(sender, { $inc: { unreadCount: isRead ? -1 : 1 } });
+    }
+    return;
+  }
+
+  await mercury.db.SenderStats.mongoModel.updateOne(
+    sender,
+    {
+      $set: { senderName, ...contactId },
+      // Mail is not always saved oldest first: a backfill starts with the newest.
+      $min: { firstReceivedAt: sentAt },
+      $max: { lastReceivedAt: sentAt },
+      $inc: { emailCount: 1, unreadCount: isRead ? 0 : 1 },
+    },
+    { upsert: true }
+  );
+  await mercury.db.SenderStats.mongoModel.updateOne(
+    { ...sender, lastReceivedAt: sentAt },
+    { $set: { lastSubject: subject, senderCategory: detectCategory(senderEmail, subject, "") } }
+  );
+}
+
+/** Rechecks stored unread emails, for changes Gmail can no longer list. `seen` were just checked. */
+async function recheckUnread(gmail: any, ownerUserId: string, contacts: Map<string, ContactInfo>, seen: Set<string>) {
+  const unread = await mercury.db.Message.mongoModel
+    .find({ ownerUserId, channel: "EMAIL", isRead: false }, { messageId: 1 })
+    .lean();
+  const ids = unread.map((m: any) => m.messageId).filter((id: string) => id && !seen.has(id));
+  const { results } = await mapInChunks(ids, GMAIL_FETCH_CONCURRENCY, (id: string) => fetchMessageMetadata(gmail, id));
+  for (let i = 0; i < ids.length; i++) await saveMessage(ownerUserId, ids[i], results[i], contacts);
+}
+
 async function fullBackfill({
   gmail,
   ownerUserId,
-  months = 6,          // ⏱ default: last 6 months
+  cutoff,              // ⏱ how far back to read
   maxMessages = 5000,  // 🛑 hard safety cap
 }: {
   gmail: any;
   ownerUserId: string;
-  months?: number;
+  cutoff: Date;
   maxMessages?: number;
 }) {
-  console.log("🔁 Starting one-time Gmail backfill (limited, parallel metadata)");
+  console.log("🔁 Starting Gmail backfill (limited, parallel metadata)");
 
-  // 1️⃣ Compute cutoff date (YYYY-MM-DD)
-  const afterDate = (() => {
-    const d = new Date();
-    d.setMonth(d.getMonth() - months);
-    return d.toISOString().split("T")[0];
-  })();
+  console.log(`📅 Backfill cutoff: ${cutoff.toISOString().split("T")[0]}`);
 
-  console.log(`📅 Backfill cutoff: after:${afterDate}`);
-
+  const contacts = await loadContacts(ownerUserId);
+  const seen = new Set<string>();
   const backfillStarted = Date.now();
   let pageToken: string | undefined;
+  let reachedCutoff = false;
   let processed = 0;
   let metadataMs = 0;
   let mongoMs = 0;
@@ -268,7 +350,7 @@ async function fullBackfill({
       userId: "me",
       maxResults: 100,
       pageToken,
-      q: `after:${afterDate}`,
+      // No `q` here: Google refuses searches with the gmail.metadata scope.
     });
     listMs += Date.now() - listStarted;
 
@@ -289,75 +371,27 @@ async function fullBackfill({
     );
     metadataMs += pageMetadataMs;
 
+    // Gmail lists the newest mail first. Only a page with nothing recent ends the backfill,
+    // because imported mail can be slightly out of order.
+    const found = msgDatas.filter(Boolean);
+    reachedCutoff =
+      found.length > 0 && found.every((m: any) => Number(m.internalDate) < cutoff.getTime());
+
     const mongoStarted = Date.now();
     for (let i = 0; i < msgDatas.length; i++) {
       const msgData = msgDatas[i];
-      const msgId = ids[i];
       processed++;
-      if (!msgData) continue;
-
-      const { fromHeader, subject, sentAt, isRead } = parseMessageHeaders(msgData);
-      if (!fromHeader) continue;
-
-      const { senderEmail, senderName } = parseFrom(fromHeader);
-      const category = detectCategory(
-        senderEmail,
-        subject,
-        ""
-      );
-
-      const existingMessage =
-        await mercury.db.Message.mongoModel.findOneAndUpdate(
-          {
-            ownerUserId,
-            channel: "EMAIL",
-            messageId: msgId,
-          },
-          {
-            $setOnInsert: {
-              ownerUserId,
-              channel: "EMAIL",
-              messageId: msgId,
-              threadId: msgData.threadId,
-              senderEmail,
-              senderName,
-              subject,
-              sent_at: sentAt,
-              isRead,
-            },
-          },
-          { upsert: true, new: false }
-        );
-
-      if (!existingMessage) {
-        await mercury.db.SenderStats.mongoModel.findOneAndUpdate(
-          { ownerUserId, senderEmail },
-          {
-            $set: {
-              senderName,
-              senderCategory: category,
-              lastReceivedAt: sentAt,
-              lastSubject: subject,
-            },
-            $setOnInsert: {
-              firstReceivedAt: sentAt,
-            },
-            $inc: {
-              emailCount: 1,
-              unreadCount: isRead ? 0 : 1,
-            },
-          },
-          { upsert: true }
-        );
-      }
+      seen.add(ids[i]);
+      await saveMessage(ownerUserId, ids[i], msgData, contacts);
     }
     mongoMs += Date.now() - mongoStarted;
-  } while (pageToken);
+  } while (pageToken && !reachedCutoff);
+  await recheckUnread(gmail, ownerUserId, contacts, seen);
 
   const totalMs = Date.now() - backfillStarted;
   const avgMetadataMs =
     processed > 0 ? (metadataMs / processed).toFixed(1) : "0";
-  console.log(`✅ Backfill completed (${processed} messages, last ${months} months only)`);
+  console.log(`✅ Backfill completed (${processed} messages checked)`);
   console.log(
     `⏱️  Backfill timing — total=${(totalMs / 1000).toFixed(1)}s | ` +
       `gmail.list=${(listMs / 1000).toFixed(1)}s | ` +
@@ -383,6 +417,7 @@ export const messageWorker = new Worker(
   "email-ingestion",
   async (job) => {
     const { ownerUserId } = job.data;
+    const startedAt = new Date();
 
     /* 1️⃣ Load OAuth tokens */
     const tokens = await loadGoogleTokens(ownerUserId);
@@ -419,22 +454,17 @@ export const messageWorker = new Worker(
 
     /* 4️⃣ ONE-TIME BACKFILL */
     if (!syncState.backfillCompleted) {
-    const backfillMonths = 6;
-    await fullBackfill({
-      gmail,
-      ownerUserId,
-      months: backfillMonths,
-      maxMessages: 5000,
-    });
+    // Read before the backfill, so mail that arrives during it is picked up by the next sync.
     const profile = await gmail.users.getProfile({ userId: "me" });
+    await fullBackfill({ gmail, ownerUserId, cutoff: mailCutoff() });
     await mercury.db.EmailSyncState.mongoModel.updateOne(
       { ownerUserId },
       {
         $set: {
           backfillCompleted: true,
           lastHistoryId: profile.data.historyId,
-          backfillMonths,
-          backfillCompletedAt: new Date(),
+          lastSyncedAt: startedAt,
+          readStatusChecked: true,
         },
       }
     );
@@ -443,48 +473,54 @@ export const messageWorker = new Worker(
   }
     /* 5️⃣ Incremental sync using historyId */
     const history: any[] = [];
+    let newestHistoryId = syncState.lastHistoryId;
     try {
       let pageToken: string | undefined;
       do {
         const historyRes: any = await gmail.users.history.list({
           userId: "me",
           startHistoryId: syncState.lastHistoryId,
-          historyTypes: ["messageAdded"],
+          historyTypes: ["messageAdded", "messageDeleted", "labelAdded", "labelRemoved"],
           pageToken,
         });
+        // Of the first page: a change made while reading the others is then listed again next time.
+        if (!pageToken && historyRes.data.historyId) newestHistoryId = historyRes.data.historyId;
         history.push(...(historyRes.data.history || []));
         pageToken = historyRes.data.nextPageToken || undefined;
       } while (pageToken);
     } catch (err: any) {
-      // history expired → re-initialize
-      if (err.code === 404) {
-        const profile = await gmail.users.getProfile({
-          userId: "me",
+      // Gmail keeps its change list for a limited time. After a longer break, read the mail itself
+      // back to the last finished sync, so nothing that arrived in between is lost.
+      if (Number(err?.code ?? err?.response?.status) === 404) {
+        const profile = await gmail.users.getProfile({ userId: "me" });
+        const DAY_MS = 24 * 60 * 60 * 1000; // overlap: mail is not always listed in order
+        const since = syncState.lastSyncedAt ? syncState.lastSyncedAt.getTime() - DAY_MS : 0;
+        await fullBackfill({
+          gmail,
+          ownerUserId,
+          cutoff: new Date(Math.max(since, mailCutoff().getTime())),
         });
-
         await mercury.db.EmailSyncState.mongoModel.updateOne(
           { ownerUserId },
-          {
-            $set: { lastHistoryId: profile.data.historyId },
-          }
+          { $set: { lastHistoryId: profile.data.historyId, lastSyncedAt: startedAt, readStatusChecked: true } }
         );
+        console.log("🟢 Gmail change list had expired → missed mail recovered");
         return;
       }
       throw err;
     }
-    let newestHistoryId = syncState.lastHistoryId;
-
-    const addedIds: string[] = [];
+    // Which emails changed, not how: their current state is fetched below.
+    const changedIds = new Set<string>();
+    const affectsStored = (label: string) => ["UNREAD", "TRASH", "SPAM"].includes(label);
     for (const h of history) {
-      if (h.id) newestHistoryId = h.id;
-      if (!h.messagesAdded) continue;
-      for (const { message } of h.messagesAdded) {
-        if (message.id) addedIds.push(message.id);
+      for (const { message } of [...(h.messagesAdded || []), ...(h.messagesDeleted || [])]) {
+        if (message?.id) changedIds.add(message.id);
+      }
+      for (const { message, labelIds } of [...(h.labelsAdded || []), ...(h.labelsRemoved || [])]) {
+        if (message?.id && labelIds?.some(affectsStored)) changedIds.add(message.id);
       }
     }
-
-    // Dedupe IDs, then fetch metadata in parallel chunks
-    const uniqueIds = [...new Set(addedIds)];
+    const uniqueIds = [...changedIds];
     const incrementalStarted = Date.now();
     const { results: msgDatas, elapsedMs: metadataMs } = await mapInChunks(
       uniqueIds,
@@ -492,102 +528,19 @@ export const messageWorker = new Worker(
       (id) => fetchMessageMetadata(gmail, id)
     );
 
+    const contacts = await loadContacts(ownerUserId);
     for (let i = 0; i < msgDatas.length; i++) {
-      const msgData = msgDatas[i];
-      const msgId = uniqueIds[i];
-      if (!msgData) continue;
-
-      const { fromHeader, subject, sentAt, isRead } = parseMessageHeaders(msgData);
-      if (!fromHeader) continue;
-
-      const { senderEmail, senderName } = parseFrom(fromHeader);
-
-      const existingMessage =
-        await mercury.db.Message.mongoModel.findOneAndUpdate(
-          {
-            ownerUserId,
-            channel: "EMAIL",
-            messageId: msgId,
-          },
-          {
-            $setOnInsert: {
-              ownerUserId,
-              channel: "EMAIL",
-              messageId: msgId,
-              threadId: msgData.threadId,
-              senderEmail,
-              senderName,
-              subject,
-              sent_at: sentAt,
-              isRead,
-            },
-          },
-          { upsert: true, new: false }
-        );
-
-      if (!existingMessage) {
-        const contact = await mercury.db.Contact.mongoModel
-          .findOne({
-            ownerUserId,
-            primaryEmail: senderEmail,
-          })
-          .lean();
-        const relationship = contact?.relationship ?? "STRANGER";
-        const priorityScore = emailcalculatePriorityScore(
-          relationship,
-          subject,
-          "",
-          senderEmail
-        );
-
-        await mercury.db.Message.mongoModel.updateOne(
-          {
-            ownerUserId,
-            channel: "EMAIL",
-            messageId: msgId,
-          },
-          {
-            $set: {
-              contactId: contact?._id,
-              priorityScore,
-            },
-          }
-        );
-
-        const category = detectCategory(
-          senderEmail,
-          subject,
-          ""
-        );
-
-        await mercury.db.SenderStats.mongoModel.findOneAndUpdate(
-          { ownerUserId, senderEmail },
-          {
-            $set: {
-              senderName,
-              lastReceivedAt: sentAt,
-              senderCategory: category,
-              lastSubject: subject,
-              contactId: contact?._id,
-            },
-            $setOnInsert: {
-              firstReceivedAt: sentAt,
-            },
-            $inc: {
-              emailCount: 1,
-              unreadCount: isRead ? 0 : 1,
-            },
-          },
-          { upsert: true }
-        );
-      }
+      await saveMessage(ownerUserId, uniqueIds[i], msgDatas[i], contacts);
+    }
+    if (!syncState.readStatusChecked) {
+      await recheckUnread(gmail, ownerUserId, contacts, changedIds);
     }
 
     /* 6️⃣ Persist new historyId */
     await mercury.db.EmailSyncState.mongoModel.updateOne(
       { ownerUserId },
       {
-        $set: { lastHistoryId: newestHistoryId },
+        $set: { lastHistoryId: newestHistoryId, lastSyncedAt: startedAt, readStatusChecked: true },
       }
     );
     const totalMs = Date.now() - incrementalStarted;

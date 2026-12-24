@@ -1,9 +1,14 @@
 import { google } from "googleapis";
+import { GraphQLError } from "graphql";
 import mercury from "@mercury-js/core";
 import { deleteMailDataForever, setMailDataHidden } from "./gmailData";
 import { deleteGoogleTokens, hasGoogleTokens, loadGoogleTokens, saveGoogleTokens } from "./gmailTokens";
 
-const GMAIL_READ_SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
+/** gmail.metadata is what Vigil asks for. gmail.readonly also covers it: vigil-mcp asked for that before. */
+const GMAIL_SCOPES = [
+  "https://www.googleapis.com/auth/gmail.metadata",
+  "https://www.googleapis.com/auth/gmail.readonly",
+];
 
 /**
  * Saves the Gmail access a user granted while connecting vigil-mcp.
@@ -31,7 +36,7 @@ export const connectGmail = async (
   if (info.email?.toLowerCase() !== user.email.toLowerCase()) {
     throw new Error("The Gmail permission belongs to a different Google account.");
   }
-  if (!info.scopes.includes(GMAIL_READ_SCOPE)) {
+  if (!info.scopes.some((scope) => GMAIL_SCOPES.includes(scope))) {
     throw new Error("Gmail access was not granted.");
   }
 
@@ -55,6 +60,51 @@ export const startGmailSync = async (queue: any, userId: string) => {
     await previous.remove();
   }
   await queue.add("email-ingestion", { ownerUserId: userId }, { jobId, removeOnComplete: false });
+};
+
+const FRESH_FOR_MS = 2 * 60 * 1000;
+const REFRESH_WAIT_MS = 5_000;
+const refreshing = new Map<string, Promise<void>>();
+
+const syncAndWait = async (queue: any, userId: string) => {
+  const state = await mercury.db.EmailSyncState.mongoModel.findOne({ ownerUserId: userId }).lean();
+  if (state?.lastSyncedAt && Date.now() - state.lastSyncedAt.getTime() < FRESH_FOR_MS) return;
+  if (!(await hasGoogleTokens(userId))) return;
+
+  await startGmailSync(queue, userId);
+  const deadline = Date.now() + REFRESH_WAIT_MS;
+  while (Date.now() < deadline) {
+    const job = await queue.getJob(`gmail-sync-${userId}`);
+    const jobState = await job?.getState();
+    if (!job || jobState === "completed") return;
+    if (jobState === "failed") throw new Error(job.failedReason);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+};
+
+/**
+ * Called before answering a question: brings the mail up to date, unless that just happened.
+ * Waits a few seconds at most, then the sync finishes in the background and the stored mail is used.
+ */
+export const refreshGmail = async (queue: any, userId: string): Promise<void> => {
+  let refresh = refreshing.get(userId);
+  if (!refresh) {
+    // The timeout also covers Redis: its client waits forever while disconnected.
+    refresh = Promise.race([
+      syncAndWait(queue, userId),
+      new Promise<void>((resolve) => setTimeout(resolve, REFRESH_WAIT_MS + 1_000)),
+    ]).finally(() => refreshing.delete(userId));
+    refreshing.set(userId, refresh);
+  }
+  try {
+    await refresh;
+  } catch (err: any) {
+    // Google's answer when the user removed the access or it expired.
+    if (err.message?.includes("invalid_grant")) {
+      throw new GraphQLError("Vigil no longer has access to this Gmail account. Please connect Gmail again.");
+    }
+    console.error("Could not refresh Gmail before answering:", err.message);
+  }
 };
 
 const SYNC_STOP_TIMEOUT_MS = 20_000;

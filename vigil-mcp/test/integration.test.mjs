@@ -19,7 +19,7 @@ const ALICE_JWT = fakeJwt({ id: "u1", email: "alice@gmail.com", exp: Math.floor(
 
 // Google "code" -> Google ID token -> Vigil account
 const GOOGLE_CODES = { "code-alice": "idtoken-alice", "code-stranger": "idtoken-stranger", "code-no-gmail": "idtoken-alice" };
-const GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
+const GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.metadata";
 
 const graphqlCalls = [];
 let wakeCalls = 0;

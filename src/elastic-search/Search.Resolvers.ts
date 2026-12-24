@@ -10,7 +10,7 @@ import { emailQueue, messageWorker } from "../utils/queue";
 import { ApolloCtx, ctxUser } from "../connect";
 import { setContext } from "../helpers/setContext.ts";
 import { ensureContactForSender } from "../functions";
-import { connectGmail, deleteGmailData, disconnectGmail, startGmailSync } from "../helpers/gmailConnection";
+import { connectGmail, deleteGmailData, disconnectGmail, refreshGmail, startGmailSync } from "../helpers/gmailConnection";
 import { gmailConsentPageUrl } from "../helpers/gmailConsentPage";
 import jwt from "jsonwebtoken";
 import { UserOAuthTokens } from "../models/UserOAuthTokens.ts";
@@ -44,6 +44,7 @@ export const resolvers = {
     { input }: { input?: { limit?: number; minPriority?: number } },
     ctx: any
     ) => {
+    if (ctx.user?.id) await refreshGmail(emailQueue, String(ctx.user.id));
     try {
       const ownerUserId = ctx.user.id;
       const limit = input?.limit ?? 2;
@@ -92,6 +93,7 @@ export const resolvers = {
       { input }: { input: { isEmail: boolean } },
       ctx: any
     ) => {
+      if (ctx.user?.id) await refreshGmail(emailQueue, String(ctx.user.id));
       try {
       const ownerUserId = new mongoose.Types.ObjectId(ctx.user.id);
       const senderStats = await mercury.db.SenderStats.mongoModel.find({

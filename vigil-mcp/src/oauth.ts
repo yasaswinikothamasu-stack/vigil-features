@@ -29,7 +29,7 @@ import { Sealer, shortHash } from "./seal.js";
 import { VigilApiError, VigilClient } from "./vigilClient.js";
 
 export const GOOGLE_CALLBACK_PATH = "/oauth/google/callback";
-const GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
+const GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.metadata";
 const PENDING_TTL = 10 * 60; // user has 10 minutes to finish Google sign-in
 const CODE_TTL = 5 * 60;
 const DEFAULT_TOKEN_TTL = 7 * 24 * 3600;
